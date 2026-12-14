@@ -66,14 +66,15 @@ static const CodeSig kMenuCodeSigs[] = {
 };
 
 // ---- mod actions (pilot.ini: keyboard = Windows virtual key, gamepad = "ofs,val" like bio3.ini) ----
-enum ModAction { ModMenu = 0, ModHd, ModFps60, ModReload, kModActions };
+enum ModAction { ModMenu = 0, ModHd, ModFps60, ModReload, ModScreenshot, kModActions };
 struct ModBinding { int vk = 0; PadBind pad; };
 struct ModInfo { const char* keyIni; const char* padIni; int vk; PadBind pad; };
 static const ModInfo kMod[kModActions] = {
     {"options_key", "menu_pad", VK_F5, {kPadStart, 128}},   // options_key: fx 2026-11-08 key, now opens this menu
     {"hd_key", "hd_pad", VK_F8, {kPadBack, 128}},           // fix 2026-11-11b: Back / Share (was the game's PS Select)
     {"fps60_key", "fps60_pad", VK_F7, {}},
-    {"reload_key", "reload_pad", 'R', {51, 128}}};          // Y / Triangle: the face button free in the default layout
+    {"reload_key", "reload_pad", 'R', {51, 128}},           // Y / Triangle: the face button free in the default layout
+    {"screenshot_key", "screenshot_pad", VK_F11, {}}};     // user PNG, F12 stays free for Steam
 
 // ---- offsets ----
 enum class PadKind { None, Axis, Pov, Button };

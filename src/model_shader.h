@@ -494,6 +494,8 @@ public:
         device_->SetPixelShaderConstantF(2,&d.light.rows[0][0],10);
         float profile[4];std::memcpy(profile,d.light.profile1,16);profile[2]=lit?1.f:0.f;device_->SetPixelShaderConstantF(12,profile,1);
         device_->SetPixelShaderConstantF(14,&d.mesh->materialMetal[m*kMetalParams],4);
+        const float surface[4]={(d.mesh->materialFlags[m]&BlackSteel)?1.f:0.f,0,0,0};
+        device_->SetPixelShaderConstantF(18,surface,1);
         return true;
     }
     // fx 2026-11-11e: the grain of leather, computed once - cells with fine grooves between them (the distance to the nearest
@@ -534,22 +536,68 @@ public:
         }
         return true;
     }
-    // fx 2026-11-11e: the LEATHER shaders for material m of d when it is a Leather material with a linear skin (opaque phase);
+    // s0 = albedo, s1 = shadow, s2 = grain. Borrow s3 only in a flush which
+    // draws a wardrobe material. Restore it even if a draw or bind fails.
+    struct FabricSampler {
+        IDirect3DDevice9* device=nullptr;
+        IDirect3DBaseTexture9* previous=nullptr;
+        static constexpr D3DSAMPLERSTATETYPE state[]={D3DSAMP_ADDRESSU,D3DSAMP_ADDRESSV,D3DSAMP_MINFILTER,D3DSAMP_MAGFILTER,
+                                                     D3DSAMP_MIPFILTER,D3DSAMP_SRGBTEXTURE,D3DSAMP_MIPMAPLODBIAS,D3DSAMP_MAXMIPLEVEL};
+        static constexpr DWORD value[]={D3DTADDRESS_CLAMP,D3DTADDRESS_CLAMP,D3DTEXF_LINEAR,D3DTEXF_LINEAR,D3DTEXF_LINEAR,FALSE,0,0};
+        DWORD saved[_countof(state)]{};
+        bool bind(IDirect3DDevice9* d,IDirect3DTexture9* map){
+            if(!device){
+                for(unsigned i=0;i<_countof(state);++i)if(FAILED(d->GetSamplerState(3,state[i],&saved[i])))return false;
+                if(FAILED(d->GetTexture(3,&previous)))return false;
+                device=d;
+            }
+            for(unsigned i=0;i<_countof(state);++i)if(FAILED(d->SetSamplerState(3,state[i],value[i])))return false;
+            return SUCCEEDED(d->SetTexture(3,map));
+        }
+        ~FabricSampler(){
+            if(!device)return;
+            device->SetTexture(3,previous);if(previous)previous->Release();
+            for(unsigned i=0;i<_countof(state);++i)device->SetSamplerState(3,state[i],saved[i]);
+        }
+    };
+    bool fabricWarned_=false,fabricLogged_=false,reginaLogged_=false,reginaWarned_=false;
+    // LEATHER for linear skin (opaque phase), or FABRIC for the affine wardrobe.
     // sets the draw's light (PS c2..c12, profile z = lit: the vertex-light variant never set them), the eye (PS c20), the
     // leather.txt values (PS c21..c26) and the grain map (s2). The shadow map / flash constants c14..c19 stay as the draw
     // set them. false = draw it as before (other skins, failed build).
-    bool beginLeather(const re3gpu::Draw& d,std::size_t m,bool lit,unsigned variant){
-        if(!(d.mesh->materialFlags[m]&Leather)||(d.skin!=re3gpu::Skin::Linear&&d.skin!=re3gpu::Skin::LinearPose)||d.mesh->materialLeather.size()<(m+1)*kLeatherParams)return false;
-        if(!leatherOn||!ensureLeatherGrain())return false;
+    bool beginLeather(const re3gpu::Draw& d,std::size_t m,bool lit,unsigned variant,FabricSampler& sampler){
+        const auto flags=d.mesh->materialFlags[m];
+        const bool fabric=(flags&Fabric)!=0;
+        if(fabric){
+            if(!lit||d.skin!=re3gpu::Skin::Affine||!d.textures[m].stp)return false;
+        }else if(!(flags&Leather)||!leatherOn||(d.skin!=re3gpu::Skin::Linear&&d.skin!=re3gpu::Skin::LinearPose)||d.mesh->materialLeather.size()<(m+1)*kLeatherParams)return false;
+        if(!ensureLeatherGrain()){
+            if(fabric&&!fabricWarned_){fabricWarned_=true;log("MODEL_FABRIC_GRAIN_FAILED plain materials kept\n");}
+            return false;
+        }
         IDirect3DVertexShader9* vertex=nullptr;IDirect3DPixelShader9* pixel=nullptr;
-        if(!gpuShaders_.leather(device_,d.skin==re3gpu::Skin::LinearPose,variant==2,vertex,pixel)){
-            if(!leatherWarned_){leatherWarned_=true;char text[700];std::snprintf(text,sizeof(text),"MODEL_LEATHER_SHADER_FAILED %.600s; Leather materials draw as plain materials\n",gpuShaders_.lastError().c_str());log(text);}
+        const bool regina=fabric&&leatherOn&&d.mesh->reginaLeather;
+        bool ready=regina&&gpuShaders_.leather(device_,false,variant==2,vertex,pixel,true,true);
+        if(regina&&!ready&&!reginaWarned_){reginaWarned_=true;log("MODEL_REGINA_SHADER_FAILED falling back to fabric\n");}
+        if(!ready&&!gpuShaders_.leather(device_,d.skin==re3gpu::Skin::LinearPose,variant==2,vertex,pixel,fabric)){
+            bool& warned=fabric?fabricWarned_:leatherWarned_;
+            if(!warned){warned=true;char text[700];std::snprintf(text,sizeof(text),"MODEL_%s_SHADER_FAILED %.600s; plain materials kept\n",fabric?"FABRIC":"LEATHER",gpuShaders_.lastError().c_str());log(text);}
             return false;}
-        if(FAILED(device_->SetVertexShader(vertex))||FAILED(device_->SetPixelShader(pixel)))return false;
+        if(fabric&&!sampler.bind(device_,d.textures[m].stp)){
+            if(!fabricWarned_){fabricWarned_=true;log("MODEL_FABRIC_SAMPLER_FAILED plain materials kept\n");}
+            return false;
+        }
+        if(FAILED(device_->SetVertexShader(vertex))||FAILED(device_->SetPixelShader(pixel))){
+            device_->SetVertexShader(gpuShaders_.vertex(device_,d.skin,variant));device_->SetPixelShader(gpuShaders_.pixel(device_,variant));
+            if(fabric&&!fabricWarned_){fabricWarned_=true;log("MODEL_FABRIC_BIND_FAILED plain materials kept\n");}
+            return false;
+        }
+        if(ready&&!reginaLogged_){reginaLogged_=true;log("MODEL_REGINA_LEATHER active skin=affine profile=panels\n");}
+        if(fabric&&!fabricLogged_){fabricLogged_=true;log("MODEL_FABRIC_SHADER active skin=affine map=roughness,metallic,response\n");}
         device_->SetPixelShaderConstantF(2,&d.light.rows[0][0],10);
         float profile[4];std::memcpy(profile,d.light.profile1,16);profile[2]=lit?1.f:0.f;device_->SetPixelShaderConstantF(12,profile,1);
         const float eye[4]={d.eye[0],d.eye[1],d.eye[2],0};device_->SetPixelShaderConstantF(20,eye,1);
-        device_->SetPixelShaderConstantF(21,&d.mesh->materialLeather[m*kLeatherParams],6);
+        if(!fabric)device_->SetPixelShaderConstantF(21,&d.mesh->materialLeather[m*kLeatherParams],6);
         static constexpr D3DSAMPLERSTATETYPE kState[]={D3DSAMP_ADDRESSU,D3DSAMP_ADDRESSV,D3DSAMP_MINFILTER,D3DSAMP_MAGFILTER,D3DSAMP_MIPFILTER,D3DSAMP_SRGBTEXTURE};
         static constexpr DWORD kValue[]={D3DTADDRESS_WRAP,D3DTADDRESS_WRAP,D3DTEXF_LINEAR,D3DTEXF_LINEAR,D3DTEXF_LINEAR,FALSE};
         if(!leatherBound_){leatherBound_=true;for(unsigned i=0;i<6;++i){device_->GetSamplerState(2,kState[i],&leatherSampler_[i]);device_->SetSamplerState(2,kState[i],kValue[i]);}
@@ -572,6 +620,7 @@ public:
     // Draws the gathered models, each limited to the camera depth of its buckets. weight: 1 = the build itself, below 1
     // the in-between frame. The caller holds the scene open. Device state comes back as it was.
     HRESULT drawGpu(const re3gpu::Entry* entries,std::size_t count,float weight,re3gpu::Stats& stats){
+        FabricSampler fabricSampler;
         if(resetPending_)return D3DERR_DEVICELOST;
         if(!device_||!shader_)return E_INVALIDARG;
         // lighting round 2026-11-10: variant 2 = per-pixel light with the actor's shadow map and the flash light
@@ -683,7 +732,7 @@ public:
                     // crystals round 2026-11-07: a Gem material (blended phase, linear skin) takes the GEM shaders, far facets first
                     const bool gem=beginGem(d,m,lit);
                     const bool metal=!gem&&beginMetal(d,m,lit);   // door round 2026-11-11
-                    const bool leather=!gem&&!metal&&!phase&&beginLeather(d,m,lit,variant);   // fx 2026-11-11e
+                    const bool leather=!gem&&!metal&&!phase&&beginLeather(d,m,lit,variant,fabricSampler);
                     for(unsigned side=0;side<(gem?2u:1u)&&SUCCEEDED(hr);++side){
                         if(gem){const float* g=&d.mesh->materialGem[m*kGemParams];const float pass[4]={side?1.f:-1.f,g[9],g[10],g[11]};device_->SetPixelShaderConstantF(16,pass,1);}
                         if(range2.staticIndices){bindStatic();

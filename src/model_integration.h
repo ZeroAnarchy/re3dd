@@ -3,6 +3,10 @@
 #include "model_hand_ik.h"
 #include "model_wounds.h"
 #include "model_fps60.h"
+#include "model_pl05_cloth.h"
+#include "model_head_pivot.h"
+#include "model_jill_pose.h"
+#include "model_black_steel.h"
 #include "fx_slime_sim.h"   // fx 2026-11-11e: the slime simulation (pure; model_gpu.h is in by now)
 #include <map>
 #include <tuple>
@@ -19,6 +23,9 @@ struct ModelAsset {
     re3shoulder::ShoulderCorrective shoulderCorrective;
     re3poseweights::PoseWeights poseWeights; // pose-weights.txt (round 3): sleeve weights blended in for forward-raised arms
     re3face::FaceRig face;
+    pl05cloth::Panel skirt;
+    re3neck::Joint cervical;
+    bool jillBody=false,pl05Palm=false;
     bool characterBody=false; // a whole-body actor replacement (near-cut and part-visibility guards apply)
     bool limbCap=false;   // fx3 2026-11-08 wall: built by limbCaps (the caps over the holes of gone/split parts)
     size_t bytes=0,textureBytes=0;uint32_t lastUsed=0;
@@ -414,6 +421,44 @@ struct ActorRuntime{
     re3model::NativeLighting nativeLight;bool nativeLightKnown=false;   // fx 2026-11-11e: the whole native light of its last build (the slime at Nemesis' hand)
 };
 static std::unordered_map<void*,ActorRuntime> actorRuntime;
+// Per-visit storage, including enemies outside the current camera and kit
+// meshes. Only scan on insertion or a live reduction. There are no cached
+// actor pointers or counters to invalidate on slot reuse or model changes.
+static int woundRoomLimit=re3wound::kDefaultRoomLimit;
+static uint64_t woundOrder=0;
+static size_t woundSubmitted=0;
+static size_t trimRoomWounds(){
+    size_t count=0;
+    for(const auto& kv:actorRuntime)count+=kv.second.wounds.size();
+    const size_t keep=modelWoundsEnabled?size_t(woundRoomLimit):0u;
+    while(count>keep){
+        std::vector<re3wound::Wound>* oldest=nullptr;
+        for(auto& kv:actorRuntime){
+            auto& list=kv.second.wounds;
+            if(!list.empty()&&(!oldest||list.front().order<oldest->front().order))oldest=&list;
+        }
+        oldest->erase(oldest->begin());
+        --count;
+    }
+    return count;
+}
+static void setRoomWoundLimit(int n){
+    woundRoomLimit=re3wound::roomLimit(n);
+    const auto kept=trimRoomWounds();
+    log("MODEL_WOUND_BUDGET room_limit=%d kept=%zu",woundRoomLimit,kept);
+}
+static void storeRoomWound(ActorRuntime& actor,re3wound::Wound&& patch){
+    if(!modelWoundsEnabled||!woundRoomLimit)return;
+    patch.order=++woundOrder;
+    actor.wounds.push_back(std::move(patch));
+    trimRoomWounds();
+}
+static re3wound::Window roomWoundWindow(const ActorRuntime& actor){
+    const size_t limit=modelWoundsEnabled?size_t(woundRoomLimit):0u;
+    const size_t n=(std::min)(actor.wounds.size(),limit-(std::min)(limit,woundSubmitted));
+    woundSubmitted+=n;
+    return {actor.wounds,n};
+}
 static ActorRuntime& actorState(void* actor,uint8_t modelId,const std::string& asset,uint32_t serial){
     if(actorRuntime.size()>64)for(auto it=actorRuntime.begin();it!=actorRuntime.end();)if(serial-it->second.lastSerial>600)it=actorRuntime.erase(it);else ++it;
     auto& state=actorRuntime[actor];
@@ -462,6 +507,10 @@ struct ActorRule{bool player=false,anyCostume=false;uint8_t modelId=0;uint32_t c
     int headPart=1,blownPart=-1;std::map<unsigned,std::string> extraParts;uint64_t keepNative=0;uint32_t cutParts=0;bool partScale=false;};
 static std::vector<ActorRule> modelActorRules;
 static bool modelCharactersAllRooms=true;
+
+#include "model_jill_wardrobe.h"
+#include "model_story_parts.h"
+
 static void loadActorRules(){
     modelActorRules.clear();std::ifstream in(root+"/model-pack/actors.txt");std::string line;unsigned number=0;
     while(std::getline(in,line)){
@@ -601,7 +650,7 @@ struct WeaponFit{bool muzzle=false,support=false,move22=false;float shift[3]{},p
 static std::map<std::string,WeaponFit> modelWeaponFits;
 static std::vector<re3handik::Row> modelHandIk;   // fix 2026-10-25b: model-pack/hand-ik.txt (model_hand_ik.h)
 // hand matrix (part 4 +0x40, the pointer the gun routines pass to 43D370) -> shifts of the HD weapon drawn on it
-struct MuzzleHand{float shift[3],port[3];uint32_t serial;bool dropped;float drop[9],pivot[3];re3model::Matrix3x4 hand;};
+struct MuzzleHand{jillpose::Display display;float shift[3],port[3];uint32_t serial;bool dropped;float drop[9],pivot[3];re3model::Matrix3x4 hand;};
 static std::unordered_map<const void*,MuzzleHand> muzzleHands;
 static void loadWeapons(){
     modelWeapons.clear();modelItemWeapons.clear();modelWeaponFits.clear();std::ifstream in(root+"/model-pack/weapons.txt");std::string line;unsigned number=0;
@@ -753,7 +802,7 @@ static const ActorRule* matchActorRule(const re3bridge::ActorContext& context);
 static const ActorRule* findActorRule(const re3bridge::ActorContext& context){
     logEnemyPartStates(context);
     uint64_t key=0xcbf29ce484222325ull;auto mix=[&](uint64_t v){key=(key^v)*0x100000001b3ull;};
-    mix(context.modelId);mix(context.isPlayer);mix(context.playerCostume);mix(context.bones.size());
+    mix(context.modelId);mix(context.isPlayer);mix(hdJillCostume(context));mix(context.bones.size());
     for(const auto& b:context.bones)mix(reinterpret_cast<uintptr_t>(b.runtimeMesh));
     if(ruleMemos.size()>96)ruleMemos.clear();
     auto& memo=ruleMemos[context.actor];
@@ -767,7 +816,7 @@ static const ActorRule* matchActorRule(const re3bridge::ActorContext& context){
     modelLastLook=ResolvedLook{};
     const auto looks=context.isPlayer?modelLooks.end():modelLooks.find(context.modelId);
     for(const auto& rule:modelActorRules)
-        if(rule.player==context.isPlayer&&rule.modelId==context.modelId&&(!rule.player||rule.anyCostume||rule.costume==context.playerCostume)){
+        if(rule.player==context.isPlayer&&rule.modelId==context.modelId&&(!rule.player||rule.anyCostume||rule.costume==hdJillCostume(context))){
             if(looks!=modelLooks.end()){if(resolveLook(rule,context,looks->second,modelLastLook))return &rule;}
             else if(signatureMatches(rule,context))return &rule;
         }
@@ -847,10 +896,26 @@ static std::shared_ptr<ModelAsset> getModel(const std::string& id){
     {std::ifstream mode(root+"/"+relative+"skinning.txt");std::string selected;if(mode>>selected){if(selected=="dual-quaternion")asset->dualQuaternion=true;else if(selected=="affine-dual-quaternion")asset->affineDualQuaternion=true;else if(selected!="linear"){asset->missing=true;log("MODEL_UNAVAILABLE %s unknown skinning mode",id.c_str());return nullptr;}}}
     if(!re3model::LoadMesh(root+"/"+relative+"model.r3mesh",asset->mesh,&error)){asset->missing=true;log("MODEL_UNAVAILABLE %s %s",id.c_str(),error.c_str());return nullptr;}
     asset->bytes=asset->mesh.vertices.size()*sizeof(re3model::Vertex)+asset->mesh.indices.size()*sizeof(uint32_t)+asset->mesh.canonicalVertex.capacity()*sizeof(uint32_t);
+    const int outfit=jillBodySlot(id);
+    asset->jillBody=outfit>=0;
+    // A clone with PL05 hands opts in once for both variants of its mesh.
+    asset->pl05Palm=outfit==4||(outfit>0&&GetFileAttributesA((root+"/model-pack/"+
+        jillOutfits[outfit].asset+"/pl05-palm.txt").c_str())!=INVALID_FILE_ATTRIBUTES);
+    if(asset->jillBody && asset->affineDualQuaternion &&
+       GetFileAttributesA((root+"/"+relative+"skirt.r3cloth").c_str())!=INVALID_FILE_ATTRIBUTES){
+        if(asset->skirt.Load(root+"/"+relative,asset->mesh)){
+            asset->bytes+=asset->skirt.points.capacity()*sizeof(pl05cloth::Record);
+            log("MODEL_SKIRT %s vertices=%zu mesh-identity=verified",id.c_str(),asset->skirt.points.size());
+        }else log("MODEL_SKIRT_UNAVAILABLE %s invalid profile, static weights kept",id.c_str());
+    }
     {std::string note;auto& light=re3model::AssetLightingStore()[id];light=re3model::LoadAssetLighting(root+"/"+relative,asset->mesh,note);asset->bytes+=light.occlusion.size();
         if(!note.empty())log("%s %s",note.c_str(),id.c_str());}
     loadGemMaterials(*asset,root+"/"+relative);
-    loadMetalMaterials(*asset,root+"/"+relative);   // door round 2026-11-11
+    loadMetalMaterials(*asset,root+"/"+relative);
+    // A pack-specific metal.txt always takes precedence over this default.
+    const bool steel=blacksteel::accepts(id,asset->mesh)&&
+        !(asset->mesh.materials[0].flags&re3model::Metal)&&blacksteel::apply(asset->mesh);
+    if(steel)log("MODEL_BLACK_STEEL %s masked diffuse + GPU reflection",id.c_str());
     loadLeatherMaterials(*asset,root+"/"+relative);   // fx 2026-11-11e
     {std::ifstream wrap(root+"/"+relative+"wrap.r3wrap",std::ios::binary);
         if(wrap){
@@ -895,11 +960,22 @@ static std::shared_ptr<ModelAsset> getModel(const std::string& id){
             }else log("MODEL_FACE_RIG_UNAVAILABLE %s %s; static face kept",id.c_str(),error.c_str());
         }
     }
+    if(asset->affineDualQuaternion && id.compare(0,5,"jill-")==0 && GetFileAttributesA((root+"/"+relative+"neck.r3pivot").c_str())!=INVALID_FILE_ATTRIBUTES){
+        if(!asset->cervical.Load(root+"/"+relative,asset->mesh,asset->shoulderCorrective))
+            log("MODEL_CERVICAL_UNAVAILABLE %s invalid profile",id.c_str());
+    }
+    if(outfit==4&&asset->affineDualQuaternion){
+        const unsigned n=pl05draw::BindTips(asset->mesh);
+        if(n)log("MODEL_PL05_FINGERS %s rebound=%u",id.c_str(),n);
+    }
+    if(id=="m37" && westernpose::fit(asset->mesh))
+        log("MODEL_WESTERN_FIT centered mesh, rigid wrist");
     const UINT mipLevels=id.compare(0,7,"parity-")?8:1; // diagnostic native-palette parity assets stay single-level
     std::unordered_map<std::string,IDirect3DTexture9*> loaded; // materials sharing one image share one texture
     auto load=[&](const std::string& path)->IDirect3DTexture9*{
         auto hit=loaded.find(path);if(hit!=loaded.end()){if(hit->second)hit->second->AddRef();return hit->second;}
-        auto tex=loadReplacement(gameDevice,0,relative+path,mipLevels);loaded[path]=tex;
+        const bool metalMap=steel&&path==asset->mesh.materials[0].albedoPath;
+        auto tex=loadReplacement(gameDevice,0,relative+path,mipLevels,metalMap?blacksteel::colour:nullptr);loaded[path]=tex;
         if(tex){D3DSURFACE_DESC desc{};if(SUCCEEDED(tex->GetLevelDesc(0,&desc)))(desc.Pool==D3DPOOL_DEFAULT?asset->textureBytes:asset->bytes)+=size_t(desc.Width)*desc.Height*4;}
         return tex;};
     for(const auto& material:asset->mesh.materials){
@@ -1674,12 +1750,28 @@ static bool gpuPathOn(){
 static re3gpu::Mesh* gpuMeshOf(ModelAsset& asset){
     if(asset.gpu)return asset.gpu.get();if(asset.gpuFailed)return nullptr;
     std::vector<uint8_t> deformed(asset.mesh.vertices.size(),0);
+    for(const auto& pt:asset.skirt.points)deformed[pt.vertex]=1;
     if(modelFaceEnabled&&asset.face.Valid())for(const auto v:asset.face.Affected())deformed[v]=1;
     if(asset.affineDualQuaternion)for(const auto& e:asset.shoulderCorrective.Entries())deformed[e.vertexIndex]=1;
     const auto lit=re3model::AssetLightingStore().find(asset.id);
     const std::vector<uint8_t>* occlusion=lit!=re3model::AssetLightingStore().end()&&lit->second.sculpted&&!lit->second.occlusion.empty()?&lit->second.occlusion:nullptr;
     HRESULT hr=S_OK;asset.gpu=re3gpu::BuildMesh(modelRenderer.device(),asset.mesh,deformed,occlusion,asset.poseWeights.valid?&asset.poseWeights:nullptr,asset.affineDualQuaternion,&hr);
     if(!asset.gpu){asset.gpuFailed=true;log("MODEL_GPU_MESH_FAILED %s hr=%08lx; CPU path",asset.id.c_str(),hr);return nullptr;}
+    // This opt-in tag belongs only to the GPU copy. Shoulder/face validation
+    // continues to compare the unmodified source mesh to its disk image.
+    if(asset.jillBody&&asset.affineDualQuaternion){
+        asset.gpu->reginaLeather=asset.id=="jill-pl06"||asset.id=="jill-pl06-headless";
+        unsigned count=0;
+        for(size_t m=0;m<asset.mesh.materials.size();++m){
+            const auto& material=asset.mesh.materials[m];
+            const bool beret=asset.id=="jill-pl03" && material.stpPath=="beret-matte.png";
+            if((!beret && material.stpPath!="fabric.png")||(material.flags&~uint32_t(re3model::TwoSided|re3model::AlphaCutout)))continue;
+            asset.gpu->materialFlags[m]|=re3model::Fabric;
+            ++count;
+        }
+        if(count)log("MODEL_FABRIC %s materials=%u source=%s",asset.id.c_str(),count,
+            asset.id=="jill-pl03"&&count>1?"fabric.png+beret-matte.png":"fabric.png");
+    }
     log("MODEL_GPU_MESH %s vertices=%u dynamic=%zu morphed=%zu pose=%u kb=%zu",asset.id.c_str(),asset.gpu->vertexCount,asset.gpu->dynamicSource.size(),asset.gpu->morphed.size(),unsigned(asset.gpu->pose!=nullptr),asset.gpu->bytes>>10);
     return asset.gpu.get();
 }
@@ -1838,6 +1930,7 @@ static int appendGpuJobs(const std::shared_ptr<ModelAsset>& asset,const std::vec
             if(!okay){if(modelObserved.insert("failed:"+asset->id).second)log("MODEL_PREPARE_FAILED %s %s vertices=0",asset->id.c_str(),error.c_str());return 0;}
             modelLastShoulderFactors=factors;
             re3gpu::FillDynamic(asset->mesh,*mesh,&asset->shoulderCorrective,&factors,draw->dynamic);
+            if(!asset->skirt.points.empty())asset->skirt.Upload(asset->mesh,*mesh,draw->dynamic);
             draw->affineRows.resize(boneCount*12);for(size_t i=0;i<boneCount;++i){const auto t=re3model::Multiply(lifted&&i==1?head:bones[i],asset->mesh.inverseBind[i]);std::memcpy(&draw->affineRows[i*12],t.m,48);}
             transforms=draw->affineRows.data();stride=12;
         }else{
@@ -1856,7 +1949,8 @@ static int appendGpuJobs(const std::shared_ptr<ModelAsset>& asset,const std::vec
         re3gpu::ScreenRect(*mesh,transforms,stride,projection,draw->rect);notePlayerRows(draw->rect,projection.scaleY);
         if(fps60Enabled&&fps60Actor){std::vector<re3model::Vec3> origins;origins.reserve(boneCount);for(size_t i=0;i<boneCount;++i)origins.push_back({bones[i].m[3],bones[i].m[7],bones[i].m[11]});
             re3fps60::GpuRecorded before;
-            if(re3fps60::RecordGpu(fps60DrawKey(asset.get()),re3bridge::BuildSerial(),draw->palette,std::move(origins),nullptr,worldProjection,draw->poseFactor,draw->rect,before)&&*before.palette!=*draw->palette){
+            const bool matched=re3fps60::RecordGpu(fps60DrawKey(asset.get()),re3bridge::BuildSerial(),draw->palette,std::move(origins),nullptr,worldProjection,draw->poseFactor,draw->rect,before);
+            if(matched&&*before.palette!=*draw->palette){
                 draw->previous=before.palette;draw->previousPoseFactor[0]=before.pose[0];draw->previousPoseFactor[1]=before.pose[1];gpuUniteRect(draw->rect,before.rect);
                 // the second skin may have ended since the build before: the in-between frame still blends out of it
                 if(mesh->pose&&(before.pose[0]>0||before.pose[1]>0))draw->skin=re3gpu::Skin::LinearPose;}}
@@ -1887,7 +1981,7 @@ static uint8_t woundHue=re3wound::HueRed;
 // Wounds of a body drawn by the GPU path: the corners keep the body's bind vertex and weights, the shader adds the offset and
 // the pull toward the eye of appendWounds. Rebuilt each frame (a few hundred vertices at most per wound).
 // 03.11b: meshFilter = only the wounds of that mesh (Wound::mesh; "" = the body); null = all (unused).
-static void appendWoundsGpu(const std::vector<re3wound::Wound>& wounds,const ModelAsset& body,const std::shared_ptr<re3gpu::Draw>& bodyDraw,const std::vector<uint8_t>* hidden,
+static void appendWoundsGpu(re3wound::Window wounds,const ModelAsset& body,const std::shared_ptr<re3gpu::Draw>& bodyDraw,const std::vector<uint8_t>* hidden,
     const re3model::Projection& bodyProjection,re3bridge::ActorPlan& plan,const std::vector<uint8_t>* vertexBone,uint32_t goneBones,const std::string* meshFilter=nullptr){
     if(wounds.empty())return;
     if(meshFilter&&std::none_of(wounds.begin(),wounds.end(),[&](const re3wound::Wound& w){return w.mesh==*meshFilter;}))return;
@@ -1904,6 +1998,9 @@ static void appendWoundsGpu(const std::vector<re3wound::Wound>& wounds,const Mod
     draw->light=bodyDraw->light;draw->lit=bodyDraw->lit;draw->palette=bodyDraw->palette;draw->previous=bodyDraw->previous;draw->paletteRegs=bodyDraw->paletteRegs;
     std::memcpy(draw->rect,bodyDraw->rect,sizeof(draw->rect));draw->epoch=bodyDraw->epoch;draw->bucketHigh=bodyDraw->bucketHigh;draw->bucketLow=bodyDraw->bucketLow;draw->bucketDepth=bodyDraw->bucketDepth;draw->nearClosed=bodyDraw->nearClosed;
     for(unsigned k=0;k<3;++k)draw->eye[k]=view.m[k*4+3]-bodyDraw->origin[k];
+    size_t corners=0;
+    for(const auto& patch:wounds)if(!meshFilter||patch.mesh==*meshFilter)corners+=patch.triangles.size();
+    draw->decal.reserve(corners);
     for(unsigned texture=0;texture<re3wound::kTextures;++texture){
         const uint32_t first=uint32_t(draw->decal.size());
         for(const auto& wound:wounds){
@@ -2012,7 +2109,7 @@ static bool drawGpuJob(ModelJob& job,void* renderer){
     if(draw.listSerial==gpuListSerial){auto& entry=gpuList[draw.listIndex];entry.high=(std::max)(entry.high,job.bucket);entry.low=(std::min)(entry.low,job.bucket);}
     else{draw.listSerial=gpuListSerial;draw.listIndex=uint32_t(gpuList.size());gpuList.push_back({job.gpu,job.bucket,job.bucket});}
     modelDraws++;
-    if(job.name=="jill-standard")modelRenderedActorMask|=1;else if(job.name=="dario")modelRenderedActorMask|=2;
+    if(jillBodySlot(job.name)>=0)modelRenderedActorMask|=1;else if(job.name=="dario")modelRenderedActorMask|=2;
     if(modelObserved.insert("drawn:"+job.name).second)log("MODEL_DRAWN %s epoch=%llu buckets=%u-%u gpu",job.name.c_str(),draw.epoch,unsigned(draw.bucketLow),unsigned(draw.bucketHigh));
     return true;
 }
@@ -2098,7 +2195,7 @@ static bool appendModelJobs(const std::shared_ptr<ModelAsset>& asset,const std::
 // with the body's own skinning, shoulder corrective included, so it never slides off or lags behind.
 static void appendOverlay(const std::string& bodyName,const std::string& id,const std::vector<re3model::SkinnedVertex>& body,const re3model::Projection& bodyProjection,re3bridge::ActorPlan& plan){
     auto overlay=getModel(id);
-    if(!overlay||overlay->wrap.empty()||overlay->wrapBodyVertices!=body.size()){
+    if(!overlay||overlay->wrap.empty()||!jillOverlayFits(bodyName,id,body.size(),overlay->wrapBodyVertices)){
         if(modelObserved.insert("overlay-unavailable:"+id).second)log("MODEL_OVERLAY_UNAVAILABLE %s on %s wrap=%zu wrapBody=%u body=%zu",id.c_str(),bodyName.c_str(),overlay?overlay->wrap.size():0,overlay?overlay->wrapBodyVertices:0,body.size());
         return;
     }
@@ -2150,10 +2247,12 @@ static void takeShotsInto(const re3bridge::ActorContext& context,ActorRuntime& a
         re3wound::ShotWound made[2];re3model::Vec3 direction;
         const size_t count=shot.empty()?0:re3wound::shotWounds(shot.data(),shot.size(),it->hand,it->weapon,seed,made,&direction);
         for(size_t k=0;k<count;++k){auto& w=made[k];w.wound.mesh=targets[size_t(w.target)].mesh;
-            if(actor.wounds.size()>=re3wound::kMaxWounds)actor.wounds.erase(actor.wounds.begin());
-            if(logged<400){++logged;log("MODEL_WOUND %s model=%02x actor=%p weapon=%02x at=%.0f,%.0f,%.0f line=%u triangles=%zu texture=%u wounds=%zu delay=%u mesh=%s targets=%zu%s",name.c_str(),context.modelId,context.actor,it->weapon,
-                w.where.x,w.where.y,w.where.z,unsigned(w.onLine),w.wound.material.size(),unsigned(w.wound.texture),actor.wounds.size()+1,context.serial-it->serial,w.wound.mesh.empty()?"body":w.wound.mesh.c_str(),targets.size(),w.exit?" exit":"");}
-            actor.wounds.push_back(std::move(w.wound));}
+            const auto size=w.wound.material.size();const auto texture=w.wound.texture;
+            const auto& mesh=targets[size_t(w.target)].mesh;
+            if(!w.exit||woundRoomLimit>1)storeRoomWound(actor,std::move(w.wound));
+            if(logged<400){++logged;log("MODEL_WOUND %s model=%02x actor=%p weapon=%02x at=%.0f,%.0f,%.0f line=%u triangles=%zu texture=%u wounds=%zu delay=%u mesh=%s targets=%zu room_limit=%d%s",name.c_str(),context.modelId,context.actor,it->weapon,
+                w.where.x,w.where.y,w.where.z,unsigned(w.onLine),size,unsigned(texture),actor.wounds.size(),context.serial-it->serial,mesh.empty()?"body":mesh.c_str(),targets.size(),woundRoomLimit,w.exit?" exit":"");}
+        }
         if(count){re3wound::ShotBlood blood;blood.actor=context.actor;blood.entry=made[0].where;blood.normal=made[0].normal;blood.direction=direction;
             blood.weapon=it->weapon;blood.serial=context.serial;blood.colour=actor.bloodLightView;
             blood.hue=context.isPlayer?re3wound::HueRed:re3wound::bloodHueOf(context.modelId);   // release 1.50: green blood of the creatures
@@ -2180,7 +2279,7 @@ static void takeShotsKit(const re3bridge::ActorContext& context,ActorRuntime& ac
 // vertex sits 1.5 units out along the normal and is then pulled 10 units toward the camera eye along its own view
 // ray: the screen position stays exactly the same, the depth is always in front of the body (v12 used the normal
 // offset alone, 2 units: at grazing angles that is less than the depth step and the body won the depth test).
-static void appendWounds(const std::vector<re3wound::Wound>& wounds,const std::vector<re3model::SkinnedVertex>& body,const std::vector<uint8_t>* hidden,
+static void appendWounds(re3wound::Window wounds,const std::vector<re3model::SkinnedVertex>& body,const std::vector<uint8_t>* hidden,
     const re3model::Projection& bodyProjection,re3bridge::ActorPlan& plan,const std::string& bodyId,const std::vector<uint8_t>* vertexBone=nullptr,uint32_t goneBones=0,const std::string* meshFilter=nullptr){
     if(wounds.empty())return;
     if(meshFilter&&std::none_of(wounds.begin(),wounds.end(),[&](const re3wound::Wound& w){return w.mesh==*meshFilter;}))return;
@@ -2476,6 +2575,23 @@ static void kitPartMaterials(const ModelAsset& part,unsigned region,bool headGon
     for(size_t m=0;m<hidden.size();++m){const uint8_t tag=m<part.materialRegion.size()?part.materialRegion[m]:uint8_t(region);
         hidden[m]=uint8_t(tag==ModelAsset::Stump?!(headGone&&region==ModelAsset::Upper):tag==ModelAsset::Head?headGone:false);}
 }
+static re3story::Mesh storyPart(const re3bridge::PartSnapshot& p){
+    uint32_t v=0;uint16_t t=0,q=0;
+    if(!partMeshCounts(p,v,t,q))return {};
+    return {v,t,q};
+}
+// In R20C, Jill in the tram conversation is an NPC. Unlike Carlos she
+// inherits the player's part 4 and *its attachment* is at 15, not 22.
+// Treating 15 as a replacement hand made the entire story double go native.
+static const WeaponEntry* tramDisplay(const re3bridge::ActorContext& c,int storyOutfit){
+    if(storyOutfit<0||c.isPlayer||!c.weaponId||c.bones.size()<16||c.bones.size()>17||
+       (lightCameraKey()>>8)!=0x010cu||!c.bones[4].visible)return nullptr;
+    const auto& a=c.bones[15];
+    if(!re3story::tramLayout(c.weaponId,storyPart(c.bones[4]),a.visible,a.visible?storyPart(a):re3story::Mesh{}))return nullptr;
+    const auto it=modelWeapons.find(c.weaponId);
+    if(it==modelWeapons.end()||(a.visible&&!it->second.hide22&&it->second.aux22.empty()))return nullptr;
+    return &it->second;
+}
 static bool prepareModelActor(void*,const re3bridge::ActorContext& context,re3bridge::ActorPlan& plan){
     ModelCostTimer cost(modelFramePrepareMs);
     struct Fps60Scope{Fps60Scope(const void* actor){fps60Actor=actor;fps60Occurrences.clear();}~Fps60Scope(){fps60Actor=nullptr;}} fps60Scope(context.actor);
@@ -2492,7 +2608,7 @@ static bool prepareModelActor(void*,const re3bridge::ActorContext& context,re3br
     // characters need their full skeleton (checked below against the rule); Nemesis tentacles have 6 bones, the EM26
     // baby spider a single part
     if(!modelActive||modelFatal||!gameDevice||!gogWrapper||context.bones.empty())return false;
-    const bool jill=context.isPlayer&&context.modelId==0&&context.playerCostume==0;
+    const bool jill=context.isPlayer&&context.modelId==0&&hdJillCostume(context)==0;
     if((jill||(!context.isPlayer&&context.modelId==0x54))&&context.bones.size()<15)return false;
     const bool dario=!context.isPlayer&&context.modelId==0x54;
     const ActorRule* rule=(jill||dario||modelParity)?nullptr:findActorRule(context);
@@ -2501,7 +2617,7 @@ static bool prepareModelActor(void*,const re3bridge::ActorContext& context,re3br
     if(context.bones.size()<boneCount)return false;
     // The standard player and her attached weapon, and the characters of actors.txt, opt into other rooms.
     // Dario, props and diagnostic parity keep their original pilot scope.
-    if(!pilotRoom()&&!(jill&&!modelParity&&modelJillAllRooms)&&!(rule&&modelCharactersAllRooms))return false;
+    if(!pilotRoom()&&!(context.isPlayer&&context.modelId<=1&&!modelParity&&modelJillAllRooms)&&!(rule&&modelCharactersAllRooms))return false;
     // NPC hand+weapon: part 15 shown over the hidden hand part 4, or (Brad/Carlos cutscenes, October 2026 log) the
     // engine swapped the mesh objects of parts 4 and 15 and part 4 itself draws hand+weapon.
     // Enemy spare torso in part 15 (EM17, R118 corridor, October 2026): drawn by the HD body with the upper texture
@@ -2509,7 +2625,9 @@ static bool prepareModelActor(void*,const re3bridge::ActorContext& context,re3br
     const bool torso15Shown=rule&&!rule->player&&!rule->torso15.empty()&&context.bones.size()>15&&context.bones[15].visible;
     // fix 2026-10-25b: not for player rules (Jill PL01, Carlos): their parts 15-20 are the weapon's effect parts (mine thrower:
     // one mine per round in parts 15..20, part 15 visible while the first mine flies) and stay native as for Jill PL00
-    const bool weapon15Shown=rule&&!rule->player&&!torso15Shown&&boneCount==15&&context.bones.size()>15&&context.bones[15].visible;
+    const int storyOutfit=jillStorySlot(context);
+    const WeaponEntry* tram=rule&&rule->speaker==0&&boneCount==15?tramDisplay(context,storyOutfit):nullptr;
+    const bool weapon15Shown=rule&&!rule->player&&!torso15Shown&&!tram&&boneCount==15&&context.bones.size()>15&&context.bones[15].visible;
     uint32_t handVertices=0;uint16_t handTriangles=0,handQuads=0;
     const bool weaponInHand4=rule&&rule->hasWeaponMesh&&boneCount==15&&partMeshCounts(context.bones[4],handVertices,handTriangles,handQuads)&&
         handVertices==rule->weaponMesh.vertices&&handTriangles==rule->weaponMesh.triangles&&handQuads==rule->weaponMesh.quads;
@@ -2546,15 +2664,21 @@ static bool prepareModelActor(void*,const re3bridge::ActorContext& context,re3br
         if(i==1&&!headlessAsset.empty()&&!(part.renderAttributes&1)&&(part.renderAttributes&4)){headGone=true;continue;}
         if(semanticHidden||scaled||(part.renderAttributes&0x20)){if(modelObserved.insert("native-special-part:"+std::to_string(i)).second)log("MODEL_NATIVE_PART_FALLBACK part=%u flags=%x render=%x scale=%d,%d,%d",i,part.flags,part.renderAttributes,part.scale[0],part.scale[1],part.scale[2]);return false;}
     }
+    const bool cemetery=enemyParts&&boneCount==17&&context.modelId==0x30&&rule->asset=="creature-em30"&&
+        re3exe::gRunning==re3exe::Exe::Main&&
+        re3story::cemeteryLayout(lightCameraKey()>>8,context.modelId,unsigned(context.bones.size()),
+            storyPart(context.bones[0]),storyPart(context.bones[1]),storyPart(context.bones[8]));
     // Enemies: a visible part past the skeleton that is not the handled weapon (torn-open torso of EM17 and
     // similar) keeps the whole actor native. Player parts 15-20 are effect quads and stay native as for Jill.
-    if(rule&&!rule->player)for(size_t i=boneCount;i<context.bones.size();++i)if(context.bones[i].visible&&!(i==15&&(weapon15Shown||torso15Shown))&&
+    if(rule&&!rule->player)for(size_t i=boneCount;i<context.bones.size();++i)if(context.bones[i].visible&&!(i==15&&(weapon15Shown||torso15Shown||tram))&&
         !(i<64&&((rule->keepNative>>i)&1))&&!rule->extraParts.count(unsigned(i))){
         if(modelObserved.insert("extra-part:"+rule->asset+":"+std::to_string(i)).second)log("MODEL_EXTRA_PART_FALLBACK %s part=%zu",rule->asset.c_str(),i);return false;}
     if(!modelRenderer.resetDevice(gameDevice))return false;
     std::string name=rule?(modelLastLook.valid&&!modelLastLook.body.empty()?modelLastLook.body:rule->asset):modelParity?(jill?"parity-jill":"parity-dario"):(jill?"jill-standard":"dario");
+    // Jill also appears as an NPC during story scenes when another player is active.
+    if(storyOutfit>=0&&rule&&rule->speaker==0)name=jillOutfits[storyOutfit].asset;
     if(headGone&&context.isPlayer)name=headlessAsset;
-    auto body=getModel(name);if(!body)return false;
+    auto body=jillLoadBody(context,storyOutfit,headGone,name,getModel);if(!body)return false;
     // fix 2026-11-07/08: at a masked wall (kWallSplit): every job of this actor (body, kit, pieces, caps, weapons, wounds)
     struct WallSplitScope{WallSplitScope(const re3bridge::ActorContext& c,const std::string& n){gpuForcedBucket=modelParity?-1:wallSplitBegin(c,n);if(modelParity)gpuWallSplit=GpuWallSplit{};}~WallSplitScope(){wallSplitEnd();}} wallSplitScope(context,name);
     if(rule||headGone){body->characterBody=true;if(body->mesh.inverseBind.size()!=boneCount){if(modelObserved.insert("bone-mismatch:"+name).second)log("MODEL_UNAVAILABLE %s has %zu bones, native skeleton %u",name.c_str(),body->mesh.inverseBind.size(),boneCount);return false;}}
@@ -2638,8 +2762,14 @@ static bool prepareModelActor(void*,const re3bridge::ActorContext& context,re3br
         reattach=split;
         for(unsigned i=0;i<boneCount;++i){const auto& b=context.bones[i];if(((partGone>>i)&1u)&&(!(b.flags&1)||(b.flags&2)||(b.renderAttributes&0x20))&&parent[i]>=0)reattach|=1u<<i;}
     }
-    // nothing of the body left (zombies appearing part by part, everything shot off): the native draws the rest
-    if(enemyParts&&((partGone|split)&rule->geometry)==rule->geometry)return false;
+    // The independent tail in the cemetery can be the only surface still in
+    // front of the camera. Keep its own skin and transform rather than using
+    // the head/trunk as the visibility test for the whole actor.
+    uint32_t visibleTail=0;
+    if(cemetery&&split)for(unsigned i=1;i<=4;++i)if(context.bones[i].visible)visibleTail|=1u<<i;
+    const bool canShowTail=cemetery&&re3story::tailPresent(rule->geometry,split,partGone,visibleTail);
+    const bool noBody=enemyParts&&((partGone|split)&rule->geometry)==rule->geometry;
+    if(noBody&&!canShowTail)return false;
     if(partGone|split)ensureTriangleBones(*body);
     std::vector<re3model::MaterialTextures> actorTextures;std::vector<uint8_t> hiddenMaterials;
     const bool partMaterials=rule&&!body->materialParts.empty();
@@ -2752,6 +2882,13 @@ static bool prepareModelActor(void*,const re3bridge::ActorContext& context,re3br
         if(re3handik::Covers(modelHandIk,context.modelId,context.weaponId)&&modelObserved.size()<4000&&modelObserved.insert(note).second)
             log("MODEL_HAND_IK row=%d model=%02x weapon=%02x routine=%u,%u,%u factor=%.2f",row,context.modelId,context.weaponId,routine[0],routine[1],routine[2],f);
     }
+    if(!body->skirt.points.empty()){
+        const float swing=body->skirt.Apply(body->mesh,bones);
+        if(std::abs(swing)>.6f && modelObserved.insert("skirt-stride:"+body->id).second)
+            log("MODEL_SKIRT_STRIDE %s swing=%.3f",body->id.c_str(),swing);
+    }
+    if(!modelParity&&!headGone&&body->cervical.Apply(body->mesh,body->shoulderCorrective,bones)&&modelObserved.insert("neck:"+name).second)
+        log("MODEL_CERVICAL_ACTIVE %s pivot=%.2f,%.2f,%.2f",name.c_str(),body->cervical.cfg.bind.x,body->cervical.cfg.bind.y,body->cervical.cfg.bind.z);
     if(!modelParity)driveFace(body,actor,jill?0:dario?1:rule->speaker,bones);
     auto projection=actorProjection(context);
     if(zones||partMaterials){projection.hiddenMaterials=&hiddenMaterials;projection.sortWithinBucketByMaterial=true;}
@@ -2777,7 +2914,8 @@ static bool prepareModelActor(void*,const re3bridge::ActorContext& context,re3br
     // fx 2026-11-11f: the middle of the actor: body, weapon and kit parts are lit by the same fire
     if(lightFireOn&&!bones.empty()){re3model::Vec3 middle{};for(const auto& b:bones)middle=middle+re3model::Vec3{b.m[3],b.m[7],b.m[11]};lightActorCentre=middle*(1.f/float(bones.size()));lightActorCentreKnown=true;}
     std::shared_ptr<ModelAsset> weapon,weaponAux;
-    const WeaponEntry* weaponRule=nullptr;
+    const WeaponEntry* weaponRule=tram;
+    const unsigned attachment=tram?15u:22u;
     uint8_t equippedItem=0;
     if((jill||(rule&&rule->player))&&!modelParity&&context.weaponId){
         // the main game's player with an aliased inventory item (Glock 18C 53/54 = M92F 03)
@@ -2787,7 +2925,7 @@ static bool prepareModelActor(void*,const re3bridge::ActorContext& context,re3br
     }
     if(weaponRule){
         if(!weaponRule->main.empty()){weapon=getModel(weaponRule->main);if(!weapon)return false;}
-        if(!weaponRule->aux22.empty()&&context.bones.size()>22&&context.bones[22].visible){weaponAux=getModel(weaponRule->aux22);if(!weaponAux)return false;}
+        if(!weaponRule->aux22.empty()&&context.bones.size()>attachment&&context.bones[attachment].visible){weaponAux=getModel(weaponRule->aux22);if(!weaponAux)return false;}
         char note[160];sprintf_s(note,"weapon:%02x:%02x:%02x",context.modelId,context.weaponId,equippedItem);
         if(modelObserved.insert(note).second)log("MODEL_WEAPON model=%02x weapon=%02x item=%02x main=%s aux22=%s hide22=%u parts=%u",context.modelId,context.weaponId,equippedItem,weaponRule->main.empty()?"-":weaponRule->main.c_str(),weaponRule->aux22.empty()?"-":weaponRule->aux22.c_str(),unsigned(weaponRule->hide22),context.partCount);
     }
@@ -2807,20 +2945,34 @@ static bool prepareModelActor(void*,const re3bridge::ActorContext& context,re3br
     const WeaponFit* fit=nullptr;
     // fix 2026-10-25b: a part-22-only gun (M37, main '-') carries its muzzle row on the aux22 asset
     if(const ModelAsset* held=heldWeapon?heldWeapon.get():weapon&&context.bones[4].visible?weapon.get():!weapon&&weaponAux?weaponAux.get():nullptr){const auto hit=modelWeaponFits.find(held->id);if(hit!=modelWeaponFits.end())fit=&hit->second;}
-    if(fit&&fit->support){
+    if(!tram&&fit&&fit->support){
         const float f=re3grip::ReachForegrip(bones,{fit->foregrip[0],fit->foregrip[1],fit->foregrip[2]},{fit->palm[0],fit->palm[1],fit->palm[2]});
         if(f>0.99f&&modelObserved.insert("support:"+name).second)log("MODEL_SUPPORT_HAND %s model=%02x weapon=%02x",name.c_str(),context.modelId,context.weaponId);
     }
-    // M37 ID10 has only the hand in native part4; its actual gun remains the
-    // untouched native part22. The HD body supplies the replacement hand.
-    std::vector<re3model::SkinnedVertex> bodySkinned;const bool wearsOverlay=rule&&!rule->overlay.empty();
+    // Resolve once for the body and all its attachments. Use Jill's final
+    // costume, never the saved slot or an NPC wearing a similar mesh.
+    const int poseSlot=body->jillBody && (tram||(context.isPlayer && context.modelId<=1)) &&
+        !modelParity && !headGone && re3exe::gRunning==re3exe::Exe::Main ? jillBodySlot(body->id) : -1;
+    const auto* shownObject=weapon?weapon.get():weaponAux.get();
+    jillpose::Display display{};
+    if(shownObject && (poseSlot==0 || (poseSlot>0 && body->pl05Palm))){
+        display=jillpose::Placement(poseSlot,shownObject->id);
+        if(!tram && re3bridge::detail::Read<uint8_t>(context.actor,4)==1){
+            const bool aiming=re3bridge::detail::Read<uint8_t>(context.actor,5)==5;
+            jillpose::Apply(bones,poseSlot,shownObject->id,display,aiming,body->id=="jill-standard-alt");
+        }
+        if(modelObserved.size()<4000 && modelObserved.insert("jill-fit:"+body->id+":"+shownObject->id).second)
+            log("MODEL_JILL_FIT %s %s local=%.2f,%.2f,%.2f size=%.3f",body->id.c_str(),shownObject->id.c_str(),
+                display.shift.x,display.shift.y,display.shift.z,display.size);
+    }
+    std::vector<re3model::SkinnedVertex> bodySkinned;const bool wearsOverlay=rule&&!rule->overlay.empty()&&storyOutfit<=0;
     // v12 enemies: the native damage red of hit parts (render attribute 4, colour at part+0x78) and the wounds of the
     // player's shots
     bool woundsWanted=false;
     if(rule&&!rule->player&&!modelParity){
         uint32_t damaged=0,colour[32]{};
         for(unsigned i=0;i<boneCount&&i<32;++i)if(context.bones[i].renderAttributes&4){damaged|=1u<<i;colour[i]=re3bridge::detail::Read<uint32_t>(context.bones[i].nativePart,0x78)&0xffffffu;}
-        // The wounds stay for the whole room (cleared in beginModelBuild) and with the actor's model (actorState): a
+        // Wounds share one room budget (cleared in beginModelBuild) and track the model (actorState). A
         // part losing its native red only recolours it, and dead or downed enemies keep their wounds.
         if(damaged!=actor.damagedParts||(damaged&&actor.damageTint.size()!=body->mesh.vertices.size())){
             actor.damagedParts=damaged;re3wound::damageTint(body->mesh,colour,damaged,actor.damageTint);re3wound::damageBoneTint(colour,damaged,actor.damageBone);std::copy(colour,colour+32,actor.damageColour);
@@ -2838,11 +2990,22 @@ static bool prepareModelActor(void*,const re3bridge::ActorContext& context,re3br
     gpuBodySkinWanted=wearsOverlay||hitPending||cpuWounds;gpuLastBody.reset();
     // Jill's harness rides 1013 of her 57811 vertices: the frame of no hit skins just those on the CPU
     std::shared_ptr<ModelAsset> worn=wearsOverlay&&!hitPending&&!cpuWounds?getModel(rule->overlay):nullptr;
-    gpuBodySkinOnly=worn&&body->affineDualQuaternion&&gpuPathOn()&&!worn->wrapAnchors.empty()?&worn->wrapAnchors:nullptr;
+    gpuBodySkinOnly=worn&&body->affineDualQuaternion&&gpuPathOn()&&!worn->wrapAnchors.empty()&&
+        jillOverlayFits(name,rule->overlay,body->mesh.vertices.size(),worn->wrapBodyVertices)?&worn->wrapAnchors:nullptr;
     if(gpuBodySkinOnly)bodySkinned.swap(gpuOverlayBody);
     // kit: the body draws only while one of its materials is left (all three regions replaced: the parts alone make it HD)
     const bool bodyShown=!kit.any||std::find(hiddenMaterials.begin(),hiddenMaterials.end(),uint8_t(0))!=hiddenMaterials.end();
-    bool bodyReady=!bodyShown||appendModelJobs(body,bones,projection,plan,actorTextures.empty()?nullptr:&actorTextures,(wearsOverlay||woundsWanted)?&bodySkinned:nullptr);
+    // A separate skin pose keeps the attachment, its animation and effects
+    // in their original shared frame. Never rotate the native hand matrix.
+    std::vector<re3model::Matrix3x4> wristPose;
+    if(poseSlot>=0 && (poseSlot==0 || body->pl05Palm) && shownObject &&
+       shownObject->id=="m37" && bones.size()==15){
+        wristPose=bones;
+        westernpose::PoseWrist(wristPose[4],poseSlot);
+    }
+    const auto& skinPose=wristPose.empty()?bones:wristPose;
+    bool bodyReady=!noBody&&(!bodyShown||appendModelJobs(body,skinPose,projection,plan,actorTextures.empty()?nullptr:&actorTextures,(wearsOverlay||woundsWanted)?&bodySkinned:nullptr));
+    const bool tailOnly=!bodyReady&&canShowTail;
     const auto bodyDraw=bodyShown?gpuLastBody:std::shared_ptr<re3gpu::Draw>();gpuBodySkinWanted=false;
     const bool keptOverlayBody=gpuBodySkinOnly!=nullptr;gpuBodySkinOnly=nullptr;
     struct OverlayBodyBack{std::vector<re3model::SkinnedVertex>& a;bool on;~OverlayBodyBack(){if(on)a.swap(gpuOverlayBody);}} overlayBodyBack{bodySkinned,keptOverlayBody};
@@ -2889,7 +3052,8 @@ static bool prepareModelActor(void*,const re3bridge::ActorContext& context,re3br
     if(bodyReady&&rule&&reattach){if(bodyShown)if(auto caps=limbCaps(*body,reattach,kitBodySkip))appendModelJobs(caps,bones,capProjection,plan);
         // kit parts close their own cuts (stump.png of the part, else the body's)
         for(unsigned r=0;r<3;++r)if(kit.part[r]&&!(r==ModelAsset::Head&&headGone))if(auto caps=limbCaps(*kit.part[r],reattach,0,body.get()))appendModelJobs(caps,bones,capProjection,plan);}
-    for(unsigned k=0;k<pieces&&bodyReady;++k){
+    for(unsigned k=0;k<pieces&&(bodyReady||canShowTail);++k){
+        if(!bodyReady&&!(pieceBones[k]&visibleTail))continue;
         const unsigned r=pieceRoot[k];const bool region=headGone&&int(r)==head;
         const auto raw=re3model::FromNativeMatrix(context.bones[r].world),rigid=re3model::Multiply(raw,body->mesh.inverseBind[r]);
         std::vector<re3model::Matrix3x4> pose(boneCount,raw);
@@ -2900,7 +3064,12 @@ static bool prepareModelActor(void*,const re3bridge::ActorContext& context,re3br
         else{pieceTriangles.resize(body->triangleBone.size());for(size_t t=0;t<pieceTriangles.size();++t){const unsigned b=body->triangleBone[t];pieceTriangles[t]=uint8_t(!((pieceBones[k]>>b)&1u)||((partGone>>b)&1u));}pieceProjection.hiddenTriangles=&pieceTriangles;pieceProjection.keepBones=pieceBones[k]&~partGone;}
         // kit: a replaced head falls as the head part; the other parts' triangles of the piece ride it as the body's do
         const bool bodyPiece=region?!kit.part[ModelAsset::Head]:bodyShown;bool drawn=false;
-        if(bodyPiece){drawn=appendModelJobs(body,pose,pieceProjection,plan,actorTextures.empty()?nullptr:&actorTextures);
+        if(bodyPiece){const auto before=plan.jobs.size();
+            drawn=appendModelJobs(body,pose,pieceProjection,plan,actorTextures.empty()?nullptr:&actorTextures);
+            if(!bodyReady&&canShowTail&&drawn&&plan.jobs.size()>before){
+                bodyReady=true;
+                if(modelObserved.insert("cemetery-tail").second)log("MODEL_CEMETERY_TAIL model=%02x front=%s visible=%x",context.modelId,noBody?"hidden":"clipped",visibleTail);
+            }
             if(drawn&&!region)if(auto caps=limbCaps(*body,pieceBones[k],kitBodySkip))appendModelJobs(caps,pose,capProjection,plan);}
         for(unsigned kr=0;kr<3&&kit.any;++kr){if(!kit.part[kr])continue;
             if(region){if(kr==ModelAsset::Head)drawn|=appendModelJobs(kit.part[kr],pose,kitProjection(kr,~0u,true),plan);continue;}
@@ -2913,17 +3082,18 @@ static bool prepareModelActor(void*,const re3bridge::ActorContext& context,re3br
     projection.vertexTint=nullptr;projection.boneTint=nullptr; // the body's own vertex order only
     if(partMaterials){projection.hiddenMaterials=nullptr;projection.sortWithinBucketByMaterial=false;} // the body's own materials only
     projection.hiddenTriangles=nullptr;projection.keepBones=~0u;
-    if(jill){const auto tag=recordModelPoseSequence(context,bodyReady?modelLastSkinMode:"native-fallback",bodyReady&&body->affineDualQuaternion?&modelLastShoulderFactors:nullptr);if(!tag.empty()&&!plan.jobs.empty())reinterpret_cast<ModelJob*>(plan.jobs.front().token)->captureTag=tag;}
+    if(jill||(context.isPlayer&&body->jillBody)){const auto tag=recordModelPoseSequence(context,bodyReady?modelLastSkinMode:"native-fallback",bodyReady&&body->affineDualQuaternion?&modelLastShoulderFactors:nullptr,bones);if(!tag.empty()&&!plan.jobs.empty())reinterpret_cast<ModelJob*>(plan.jobs.front().token)->captureTag=tag;}
     if(!bodyReady)return false;
     if(wearsOverlay)appendOverlay(name,rule->overlay,bodySkinned,projection,plan);
-    if(woundsWanted){const auto* hiddenBody=zones||partMaterials?&hiddenMaterials:nullptr;static const std::string bodyMesh;
+    if(woundsWanted&&!tailOnly){const auto* hiddenBody=zones||partMaterials?&hiddenMaterials:nullptr;static const std::string bodyMesh;
         woundHue=context.isPlayer?re3wound::HueRed:re3wound::bloodHueOf(context.modelId);   // release 1.50: green blood of the creatures
         struct HueReset{~HueReset(){woundHue=re3wound::HueRed;}}hueReset;
         if(!kit.any){
             // no kit part this frame: the 2 Nov path (wounds a kit part got earlier in the visit are not the body's: left out)
             if(!bodySkinned.empty())takeShots(context,actor,*body,bodySkinned,hiddenBody,name);
-            if(bodyDraw&&bodyDraw->skin==re3gpu::Skin::Linear)appendWoundsGpu(actor.wounds,*body,bodyDraw,hiddenBody,projection,plan,&body->vertexBone,partGone|split,&bodyMesh);
-            else appendWounds(actor.wounds,bodySkinned,hiddenBody,projection,plan,body->id,&body->vertexBone,partGone|split,&bodyMesh);
+            const auto visibleWounds=roomWoundWindow(actor);
+            if(bodyDraw&&bodyDraw->skin==re3gpu::Skin::Linear)appendWoundsGpu(visibleWounds,*body,bodyDraw,hiddenBody,projection,plan,&body->vertexBone,partGone|split,&bodyMesh);
+            else appendWounds(visibleWounds,bodySkinned,hiddenBody,projection,plan,body->id,&body->vertexBone,partGone|split,&bodyMesh);
         }else{
             // 03.11b: the shot goes into the body's shown regions and every part drawn now; each mesh draws its own wounds with
             // its own vertices, materials (kitPartMaterials: a headless upper shows its stump, never the head's) and gone bones
@@ -2932,29 +3102,34 @@ static bool prepareModelActor(void*,const re3bridge::ActorContext& context,re3br
             for(unsigned r=0;r<3;++r)if(kitDrawn[r]){kitPartMaterials(*kit.part[r],r,headGone,woundHidden[r]);
                 if(kitSkinned[r].size()==kit.part[r]->mesh.vertices.size())targets.push_back({kit.part[r].get(),&kitSkinned[r],&woundHidden[r],kit.part[r]->id});}
             if(!targets.empty()&&hitPending)takeShotsKit(context,actor,targets,name);
+            const auto visibleWounds=roomWoundWindow(actor);
             if(bodyShown){
-                if(bodyDraw&&bodyDraw->skin==re3gpu::Skin::Linear)appendWoundsGpu(actor.wounds,*body,bodyDraw,hiddenBody,projection,plan,&body->vertexBone,partGone|split,&bodyMesh);
-                else appendWounds(actor.wounds,bodySkinned,hiddenBody,projection,plan,body->id,&body->vertexBone,partGone|split,&bodyMesh);}
+                if(bodyDraw&&bodyDraw->skin==re3gpu::Skin::Linear)appendWoundsGpu(visibleWounds,*body,bodyDraw,hiddenBody,projection,plan,&body->vertexBone,partGone|split,&bodyMesh);
+                else appendWounds(visibleWounds,bodySkinned,hiddenBody,projection,plan,body->id,&body->vertexBone,partGone|split,&bodyMesh);}
             for(unsigned r=0;r<3;++r){if(!kitDrawn[r])continue;const auto& part=*kit.part[r];
-                if(kitDraw[r]&&kitDraw[r]->skin==re3gpu::Skin::Linear)appendWoundsGpu(actor.wounds,part,kitDraw[r],&woundHidden[r],projection,plan,&part.vertexBone,partGone|split,&part.id);
-                else if(kitSkinned[r].size()==part.mesh.vertices.size())appendWounds(actor.wounds,kitSkinned[r],&woundHidden[r],projection,plan,part.id,&part.vertexBone,partGone|split,&part.id);}
+                if(kitDraw[r]&&kitDraw[r]->skin==re3gpu::Skin::Linear)appendWoundsGpu(visibleWounds,part,kitDraw[r],&woundHidden[r],projection,plan,&part.vertexBone,partGone|split,&part.id);
+                else if(kitSkinned[r].size()==part.mesh.vertices.size())appendWounds(visibleWounds,kitSkinned[r],&woundHidden[r],projection,plan,part.id,&part.vertexBone,partGone|split,&part.id);}
         }}
     if(weapon&&context.bones[4].visible){
-        std::vector<re3model::Matrix3x4> hand{bones[4]}; // same (smoothed) hand as the body
-        if(!appendModelJobs(weapon,hand,projection,plan))return false;
+        std::vector<re3model::Matrix3x4> hand{display.Parent(bones[4])};
+        if(!appendModelJobs(weapon,hand,projection,plan)&&!tram)return false;
     }
     if(weaponAux){
         // part 22 keeps its own native motion (barrel spin, M37 lever spin) relative to the native hand; carried over
         // to the smoothed HD hand so the piece stays on the weapon
-        const auto raw4=re3model::FromNativeMatrix(context.bones[4].world),raw22=re3model::FromNativeMatrix(context.bones[22].world);
+        const auto raw4=re3model::FromNativeMatrix(context.bones[4].world),raw22=re3model::FromNativeMatrix(context.bones[attachment].world);
         re3model::Matrix3x4 handInverse;if(!re3model::InverseAffine(raw4,handInverse))return false;
         auto local22=re3model::Multiply(handInverse,raw22);
         const auto move=modelWeaponFits.find(weaponAux->id);   // fix 2026-10-24: follows its moved weapon (hand frame)
         if(move!=modelWeaponFits.end()&&move->second.move22){local22.m[3]+=move->second.hand22[0];local22.m[7]+=move->second.hand22[1];local22.m[11]+=move->second.hand22[2];}
-        std::vector<re3model::Matrix3x4> part22{re3model::Multiply(bones[4],local22)};
-        if(!appendModelJobs(weaponAux,part22,projection,plan))return false;
+        // The M37 is entirely in the moving part. For the two other
+        // multipart props this is the very same parent as the main mesh.
+        std::vector<re3model::Matrix3x4> part22{re3model::Multiply(display.Parent(bones[4]),local22)};
+        if(!appendModelJobs(weaponAux,part22,projection,plan)&&!tram)return false;
     }
-    if(weaponRule&&(weaponAux||weaponRule->hide22||!weaponRule->aux22.empty())&&context.bones.size()>22)plan.suppressParts[22]=1;
+    if(weaponRule&&(weaponAux||weaponRule->hide22||!weaponRule->aux22.empty())&&context.bones.size()>attachment)plan.suppressParts[attachment]=1;
+    if(tram&&modelObserved.insert("tram:"+name+":"+std::to_string(context.weaponId)).second)
+        log("MODEL_TRAM_DISPLAY %s model=%02x part15=%u",name.c_str(),context.modelId,unsigned(plan.suppressParts[15]));
     // rigid HD meshes for enemy parts past the skeleton (Nemesis rocket launcher): the part's own native matrix
     // Render 0x20 is the native shatter state (4358F0 -> 4326C0/432AC0/436F70): the engine stops updating the part's
     // matrix and draws its polygons flying apart until the counter at +0x7C passes 28 and clears the part (EM35 launcher
@@ -2996,10 +3171,14 @@ static bool prepareModelActor(void*,const re3bridge::ActorContext& context,re3br
     // Diagnostic original-mesh parity retains the native weapon+hand command.
     // Production HD body includes its hands and uses a separate gun-only mesh.
     if(jill&&modelParity&&context.weaponId)plan.suppressParts[4]=0;
+    if(context.isPlayer&&context.modelId<=1){
+        static std::string previous;
+        if(previous!=name){previous=name;log("JILL_HD_BODY asset=%s native=%u hd=%u model=%02x",name.c_str(),context.playerCostume,hdJillCostume(context),context.modelId);}
+    }
     if(modelObserved.insert("actor:"+name).second)log("MODEL_ACTOR %s model=%02x weapon=%02x costume=%u parts=%u actor=%p",name.c_str(),context.modelId,context.weaponId,context.playerCostume,context.partCount,context.actor);
-    if(fit&&fit->muzzle){if(muzzleHands.size()>64)muzzleHands.clear();auto& m=muzzleHands[static_cast<const uint8_t*>(context.bones[4].nativePart)+0x40];std::copy(fit->shift,fit->shift+3,m.shift);std::copy(fit->port,fit->port+3,m.port);m.serial=context.serial;
-        m.dropped=dropped;if(dropped){std::copy(dropRot,dropRot+9,m.drop);m.pivot[0]=dropPivot.x;m.pivot[1]=dropPivot.y;m.pivot[2]=dropPivot.z;m.hand=re3model::FromNativeMatrix(context.bones[4].world);}}
-    modelPreparedActorMask|=jill?1u:dario?2u:4u;++modelPreparedActors;
+    if(!tram&&fit&&fit->muzzle){if(muzzleHands.size()>64)muzzleHands.clear();auto& m=muzzleHands[static_cast<const uint8_t*>(context.bones[4].nativePart)+0x40];std::copy(fit->shift,fit->shift+3,m.shift);std::copy(fit->port,fit->port+3,m.port);m.serial=context.serial;
+        m.display=display;m.dropped=dropped;if(dropped){std::copy(dropRot,dropRot+9,m.drop);m.pivot[0]=dropPivot.x;m.pivot[1]=dropPivot.y;m.pivot[2]=dropPivot.z;m.hand=re3model::FromNativeMatrix(context.bones[4].world);}}
+    modelPreparedActorMask|=(jill||(context.isPlayer&&body->jillBody))?1u:dario?2u:4u;++modelPreparedActors;
     lightScope.commit=true;
     return true;
 }
@@ -3016,12 +3195,13 @@ static bool beginModelBuild(void*,uint32_t serial){
     previousCamera=cameraKey;modelRenderedActorMask=0;
     fps60BuildCamera[serial&63][0]=serial;fps60BuildCamera[serial&63][1]=cameraKey;
     // v12: wounds and damage red belong to the enemies of one room visit; queued hits wait 30 frames for their actor
+    woundSubmitted=0;
     static uint32_t woundRoom=~0u;
     if((cameraKey>>8)!=woundRoom){
         ruleMemos.clear();
         size_t cleared=0;for(auto& entry:actorRuntime){cleared+=entry.second.wounds.size();entry.second.wounds.clear();entry.second.damageTint.clear();entry.second.damagedParts=0;}
         if(cleared)log("MODEL_WOUND_CLEAR room=%04x wounds=%zu",unsigned(cameraKey>>8),cleared);
-        woundRoom=cameraKey>>8;re3wound::pendingHits.clear();corpseDiagnosed=corpseAliveLogged=corpseTests=corpseHitsLogged=0;
+        woundOrder=0;woundRoom=cameraKey>>8;re3wound::pendingHits.clear();corpseDiagnosed=corpseAliveLogged=corpseTests=corpseHitsLogged=0;
     }
     re3wound::pendingHits.erase(std::remove_if(re3wound::pendingHits.begin(),re3wound::pendingHits.end(),[&](const re3wound::PendingHit& h){return serial-h.serial>30;}),re3wound::pendingHits.end());
     // QA wound-test (03.11b): the nearest candidate of the last build gets one queued hit from the eye toward its part, as if
@@ -3117,7 +3297,11 @@ static bool drawModelJob(void*,void* renderer,uintptr_t token){
     if(auto lightJob=reinterpret_cast<ModelJob*>(token);lightJob&&lightJob->glow)return drawLightJob(*lightJob,renderer);   // lighting round 2026-11-10
     if(auto slimeJob=reinterpret_cast<ModelJob*>(token);slimeJob&&slimeJob->slime)return drawSlimeJob(*slimeJob,renderer);   // fx 2026-11-11e
     if(auto gpuJob=reinterpret_cast<ModelJob*>(token);gpuJob&&gpuJob->gpu){
-        ModelCostTimer cost(fps60Pass?fps60PassDrawMs:modelFrameDrawMs);gpuInJob=true;if(!fps60Pass)++modelFrameJobs;const bool okay=drawGpuJob(*gpuJob,renderer);gpuInJob=false;return okay;}
+        ModelCostTimer cost(fps60Pass?fps60PassDrawMs:modelFrameDrawMs);gpuInJob=true;if(!fps60Pass)++modelFrameJobs;const bool okay=drawGpuJob(*gpuJob,renderer);gpuInJob=false;
+        if(okay&&!fps60Pass&&gpuJob->captureTag.compare(0,4,"SEQ-")==0){
+            captureTag=gpuJob->captureTag;captureRequested=true;
+        }
+        return okay;}
     // round models-2026-11-03: a slice with AlphaBlend runs draws its other runs now and queues the blended ones (cpuBlendFlush);
     // the queue is held over our own draws (the slice, its EndScene) and goes down before the next native work
     struct CpuJobScope{CpuJobScope(){cpuJobActive=true;}~CpuJobScope(){cpuJobActive=false;cpuBlendHold=false;}};
@@ -3160,7 +3344,7 @@ static bool drawModelJob(void*,void* renderer,uintptr_t token){
     if(re3model::IsTransientDrawStatus(hr)){if(modelObserved.insert("transient-device").second)log("MODEL_DEVICE_WAIT hr=%08lx",hr);return true;}
     if(FAILED(hr)){log("MODEL_DRAW_FAILED %s hr=%08lx",job->name.c_str(),hr);modelFatal=true;return false;}
     modelDraws++;
-    if(job->name=="jill-standard")modelRenderedActorMask|=1;else if(job->name=="dario")modelRenderedActorMask|=2;
+    if(jillBodySlot(job->name)>=0)modelRenderedActorMask|=1;else if(job->name=="dario")modelRenderedActorMask|=2;
     if((modelAutoCapture||job->captureTag.compare(0,4,"SEQ-")==0)&&!job->captureTag.empty()&&GetPrivateProfileIntA("pilot","debug_warp",0,(root+"\\pilot.ini").c_str())){captureTag=job->captureTag;captureRequested=true;}
     if(modelObserved.insert("drawn:"+job->name).second)log("MODEL_DRAWN %s epoch=%llu slices=%zu",job->name.c_str(),job->geometry->epoch,job->geometry->slices.size());
     if(modelAutoCapture&&job->name.compare(0,7,"casing-")==0&&GetPrivateProfileIntA("pilot","debug_warp",0,(root+"\\pilot.ini").c_str())){static std::unordered_map<std::string,unsigned> samples;auto n=++samples[job->name];if(n==1||n==6||n==12){captureRequested=true;captureTag=job->name+"-"+std::to_string(n);}}
@@ -3345,7 +3529,9 @@ template<bool Port> static int __cdecl effectSpawnHook(int kind,int key,const vo
         const auto hit=offset?muzzleHands.find(hand):muzzleHands.end();
         if(hit!=muzzleHands.end()&&re3bridge::BuildSerial()-hit->second.serial<=3&&re3bridge::detail::Accessible(offset,6)){
             const float* s=Port?hit->second.port:hit->second.shift;
-            float local[3];for(int k=0;k<3;++k)local[k]=offset[k]+s[k];
+            const auto& display=hit->second.display;
+            float local[]={display.shift.x,display.shift.y,display.shift.z};
+            for(int k=0;k<3;++k)local[k]+=display.size*(offset[k]+s[k]);
             re3model::Matrix3x4 inv;const MuzzleHand& h=hit->second;   // fix 2026-10-25c: lowered arms carry the effect point
             if(h.dropped&&re3model::InverseAffine(h.hand,inv)){const re3model::Vec3 p{h.pivot[0],h.pivot[1],h.pivot[2]};
                 const re3model::Vec3 w=re3model::TransformPoint(h.hand,{local[0],local[1],local[2]}),back=re3model::TransformPoint(inv,p+re3grip::Apply(h.drop,w-p));
@@ -3390,12 +3576,19 @@ static void installModels(){
     modelCharactersAllRooms=GetPrivateProfileIntA("pilot","characters_all_rooms",1,(root+"\\pilot.ini").c_str())!=0;
     modelGpuEnabled=GetPrivateProfileIntA("pilot","gpu_models",1,(root+"\\pilot.ini").c_str())!=0;
     modelWoundsEnabled=GetPrivateProfileIntA("pilot","wounds",1,(root+"\\pilot.ini").c_str())!=0;   // fix 2026-11-11: live
+    setRoomWoundLimit(int(GetPrivateProfileIntA("pilot","wound_room_limit",re3wound::kDefaultRoomLimit,(root+"/pilot.ini").c_str())));
     modelRenderer.gpuPixelLight=GetPrivateProfileIntA("pilot","gpu_pixel_light",0,(root+"\\pilot.ini").c_str())!=0;
     lightLoadConfig();   // lighting round 2026-11-10
     voiceDiscoverPacks();   // voice packs 2026-11-11: 3DD-Voice folders, speakers.ini, pilot.ini voice_pack
     installVoiceHooks();    // with or without the HD models; the English lip tracks are loaded below with the models
     if(!modelActive)return;modelRenderer.setLogger(modelMessage);
-    if(GetPrivateProfileIntA("pilot","characters",1,(root+"\\pilot.ini").c_str())){loadActorRules();loadLooks();loadKit();}
+    loadActorRules();
+    if(GetPrivateProfileIntA("pilot","characters",1,(root+"\\pilot.ini").c_str())){loadLooks();loadKit();}
+    else { // Jill is included in the smaller player-only setting as well.
+        modelActorRules.erase(std::remove_if(modelActorRules.begin(),modelActorRules.end(),[](const ActorRule& r){
+            return !(r.player&&r.modelId<=1&&!r.anyCostume&&r.costume<8);}),modelActorRules.end());
+    }
+    initJillOutfit();
     loadWeapons();
     {unsigned bad=0;if(re3handik::Load(root+"/model-pack/hand-ik.txt",modelHandIk,bad)||bad)log("MODEL_HAND_IK_TABLE rows=%zu invalid=%u",modelHandIk.size(),bad);}
     if(modelFaceEnabled){

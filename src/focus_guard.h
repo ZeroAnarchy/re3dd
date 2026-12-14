@@ -54,6 +54,43 @@
 // mask of a..g (1, 2, 4, 8, 16, 32, 64; default 119 = all but d, see Install).
 namespace re3focus {
 inline int guard = 1;
+// Some Steam installations enumerate input devices/initialise their overlay
+// during the first poll. Do not suppress the launcher's initial activation
+// sequence, or install a second swap-chain owner in the middle of it. Keep
+// early texture retirement even during this window (see issue 2 above).
+inline bool steamStarting = false;
+inline DWORD bootstrapStart = 0, lastDisplayReady = 0;
+inline unsigned completedFrames = 0;
+inline void ArmAfterStartup();
+// A separate scope around only the very first exclusive CreateDevice. The
+// ordinary focus handler is installed after it returns. DefSubclassProc
+// preserves every other message and existing owner in the procedure chain.
+class StartupScope {
+    static constexpr UINT_PTR bootId=0x33444254;
+    HWND target=nullptr;
+    static LRESULT CALLBACK DuringCreate(HWND w,UINT msg,WPARAM wp,LPARAM lp,UINT_PTR,DWORD_PTR armed){
+        if(armed && msg==WM_ACTIVATEAPP && wp){
+            log("FOCUS_BOOT activation during exclusive device creation: initial display already being built");
+            return 0;
+        }
+        return DefSubclassProc(w,msg,wp,lp);
+    }
+public:
+    StartupScope(HWND w,bool exclusive){
+        if(!exclusive || originalWndProc || !w || (!guard && !steamStarting) ||
+           GetWindowThreadProcessId(w,nullptr)!=GetCurrentThreadId())return;
+        if(GetClassLongPtrA(w,GCLP_WNDPROC)!=reinterpret_cast<ULONG_PTR>(GetModuleHandleA(nullptr))+0x10670)return;
+        if(SetWindowSubclass(w,DuringCreate,bootId,1)) target=w;
+        else log("FOCUS_BOOT subclass unavailable (%lu)",GetLastError());
+    }
+    void end(){
+        if(!target)return;
+        if(!RemoveWindowSubclass(target,DuringCreate,bootId) && IsWindow(target))
+            SetWindowSubclass(target,DuringCreate,bootId,0);
+        target=nullptr;
+    }
+    ~StartupScope(){end();}
+};
 inline unsigned parts = 119;                 // QA, pilot.ini focus_parts: 1 device change, 2 loss hidden, 4 redundant activation, 8 stand-in device, 16 early release, 32 stale minimized flag, 64 activation kept out of an open frame
 inline bool trace = false;
 inline unsigned traceLines = 0, noteLines = 0;
@@ -199,6 +236,16 @@ inline void HookSwapChain(IDirect3DDevice9* device) {
     if (FAILED(device->GetSwapChain(0, &chain)) || !chain) { Note("swap chain not available: Present is not guarded"); return; }
     void** table = *reinterpret_cast<void***>(chain);
     if (table[3] != reinterpret_cast<void*>(SwapPresentHook)) {
+        if(re3exe::gSteam && !GetPrivateProfileIntA("pilot","steam_force_swap_guard",0,Ini().c_str())){
+            HMODULE owner=nullptr;
+            GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                reinterpret_cast<LPCSTR>(table[3]),&owner);
+            if(!owner || owner!=realModule || (nextSwapPresent && table[3]!=reinterpret_cast<void*>(nextSwapPresent))){
+                Note("Steam: preserving external swap chain Present");
+                chain->Release();
+                return;
+            }
+        }
         DWORD protection = 0, unused = 0;
         if (VirtualProtect(&table[3], sizeof(void*), PAGE_READWRITE, &protection)) {
             nextSwapPresent = reinterpret_cast<SwapPresentFn2>(table[3]); table[3] = reinterpret_cast<void*>(SwapPresentHook);
@@ -235,7 +282,7 @@ template <class Create> inline HRESULT CreateFallback(HRESULT hr, const D3DPRESE
 // resets it, and the CreateDevice after that never succeeds again (QA: base DLL on the title screen, no model loaded).
 // Now everything of the mod is released when the wrapper asks for its next Direct3D object, so the old device dies before it.
 inline bool ReleaseAtDirect3DCreate(IDirect3DDevice9* device) {
-    if (!guard || !(parts & 16) || !device) return false;
+    if ((!guard && !steamStarting) || !(parts & 16) || !device) return false;
     ++earlyReleases; Trace("Direct3DCreate9 while a device of the mod is registered: its resources are released first", device);
     return true;
 }
@@ -255,6 +302,7 @@ inline void BeforeCreate(IDirect3DDevice9* old) { Trace("create, old", old); win
 inline void AfterCreate(IDirect3DDevice9* created, HRESULT hr, HWND deviceWindow) {
     if (trace && traceLines <= 400) log("FOCUS_TRACE create result=%08lx device=%p windowed_stand_in=%u", hr, static_cast<void*>(created), windowedFallback ? 1u : 0u);
     if (FAILED(hr)) return;
+    if(activationDepth)lastDisplayReady=GetTickCount();
     if (deviceWindow && deviceWindow != window) {
         window = deviceWindow; if (guard) SetTimer(window, kTimer, 250, nullptr);
         // the class procedure = the game's own (RegisterClassA at 4105D9 with 410670); taken only when it lies in the exe
@@ -356,9 +404,22 @@ bool OnWindowMessage(HWND w, UINT msg, WPARAM wp, LPARAM lp, LRESULT& result) {
         ++droppedDeviceChanges; result = DefWindowProcA(w, msg, wp, lp);
         return true;
     case WM_ACTIVATEAPP: {
+        if (wp && activationDepth && w == window) {
+            ++droppedActivations;
+            return true; // no nested display teardown while one is in progress
+        }
         if (!guard || !originalWndProc) return false;
         if (!wp) { InterlockedExchange(&appActive, 0); frontSince = 0; return false; }
         const bool wasActive = InterlockedExchange(&appActive, 1) == 1;
+        // A second focus change while the post-menu fullscreen rebuild is
+        // settling can arrive *before* WM_SIZE(RESTORED). Re-entering the
+        // game's teardown here can close the window even after CreateDevice
+        // succeeded. Wait for the normal foreground/level check in Tick.
+        if((parts&64) && !wasActive && !lost && gameDevice && w==window && lastDisplayReady &&
+           GetTickCount()-lastDisplayReady<1250 && (sizeMinimized || !GameInFront())){
+            if(!deferredActivation)Note("rapid reactivation during display restoration, deferred until foreground");
+            deferredActivation=true;frontSince=0;return true;
+        }
         if (FrameOpen()) {   // g: the game's rebuild would spin in 40AFF0 until the frame is closed, and the frame is closed by the parked game task
             if (!deferredActivation) { ++deferredCount; Note("WM_ACTIVATEAPP(TRUE) while the game task is inside an open frame (3DD menu): kept back until the frame is closed, #%u", deferredCount); }
             deferredActivation = true; frontSince = 0;
@@ -386,6 +447,13 @@ inline void Install() {
     guard = int(GetPrivateProfileIntA("pilot", "focus_guard", 1, Ini().c_str()));
     trace = GetPrivateProfileIntA("pilot", "focus_trace", 0, Ini().c_str()) != 0;
     parts = GetPrivateProfileIntA("pilot", "focus_parts", 119, Ini().c_str());   // merge (orchestrator): d, the windowed stand-in, is off by default - it never triggered in the QA of the full build, so it is untested there; focus_parts=127 switches it on
+    if (guard && re3exe::gSteam && GetPrivateProfileIntA("pilot","steam_safe_start",1,Ini().c_str())) {
+        steamStarting=true;
+        guard=0;
+        bootstrapStart=GetTickCount();
+        log("FOCUS_GUARD Steam safe start: native window activation until first steady flips");
+        return;
+    }
     if (guard && (parts & 1)) wrapperPatched = PatchWrapperDeviceChange();
     frameFlagKnown = guard && FindFrameFlag();
     log("FOCUS_GUARD %s%s%s", guard ? "on" : "off (pilot.ini focus_guard=0)",

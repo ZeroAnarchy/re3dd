@@ -19,6 +19,7 @@ static float bloodBrightness=1.f;
 // A wound is a patch of the HD body's own triangles around the hit with decal texture coordinates fixed at the hit:
 // the body's skinning carries it and nothing is projected again later.
 struct Wound{
+    std::uint64_t order=0;   // increasing across actors, including paired marks in one update
     std::vector<std::uint32_t> corners;   // body vertex of each patch corner
     std::vector<float> uv;                // decal coordinates per corner
     std::vector<std::uint32_t> triangles; // three corner indices per triangle
@@ -29,10 +30,17 @@ struct Wound{
 };
 struct PendingHit{void* actor=nullptr;std::uint8_t weapon=0;re3model::Matrix3x4 hand;std::uint32_t serial=0;};
 static std::vector<PendingHit> pendingHits;
-// blood round 2026-11-07 (user: "wounds sometimes barely show"): 24 per actor (was 12), larger decals, an exit wound on
-// the far side of the body for rifle/magnum/most handgun hits, and no more MODEL_WOUND_MISS (31 % of the hits of the
-// user's 06.11 run): a hit the native test registered always gets a wound.
-constexpr std::size_t kMaxWounds=24;
+constexpr int kDefaultRoomLimit=12,kMaxRoomLimit=64;
+inline int roomLimit(int n){return (std::max)(0,(std::min)(kMaxRoomLimit,n));}
+// Jobs copy the patch data now. An eviction from another actor later in this
+// frame cannot retract an already prepared draw, so also cap submissions.
+struct Window {
+    const std::vector<Wound>& list;
+    std::size_t count;
+    auto begin()const{return list.end()-count;}
+    auto end()const{return list.end();}
+    bool empty()const{return !count;}
+};
 // wound-decals v2 (gpt-image-2.6): 0 entry, 1 torn through cloth, 2 entry with run-off streams (+V = down the body),
 // 3 shotgun pellets, 4 exit wound
 constexpr unsigned kTextures=5;

@@ -106,6 +106,7 @@ struct Settings {
     int deadzoneOn = 250;        // analog engage radius (DirectInput range +-1000, set by the game in 4078B0)
     int deadzoneOff = 180;       // ... release radius (hysteresis)
     double lockAngle = 180;      // degrees the input may change after a camera cut before the new camera is used (180 = only a release)
+    unsigned releaseGrace = 4;   // tolerate brief gaps in input while keeping the camera basis
     double walkGate = 100;       // |angle| up to which she walks while turning; above: turn in place first
     double stairsGate = 75;      // stairs (sub 9): keep climbing while the input is within this of her facing
     double pushGate = 60;        // into obstacle / pushing (sub 10, 15)
@@ -114,6 +115,15 @@ struct Settings {
     int runThreshold = 900;
     bool turnAnimation = true;   // in-place turns set the native turn bit (native turn animation) on top of the yaw write
 };
+
+inline void SetMovement(Settings& s, int angle, int deadzone, int turn, int grace) {
+    auto clamp = [](int n, int lo, int hi) { return n < lo ? lo : n > hi ? hi : n; };
+    s.lockAngle = clamp(angle, 10, 180);
+    s.deadzoneOn = clamp(deadzone, 50, 900);
+    s.deadzoneOff = s.deadzoneOn * 7 / 10;
+    s.turnRate = clamp(turn, 32, 2048);
+    s.releaseGrace = unsigned(clamp(grace, 0, 4));
+}
 
 // analog stick with a radial dead zone + hysteresis; lx/ly = DIJOYSTATE lX/lY (lY negative = up)
 struct AnalogFilter {
@@ -144,7 +154,10 @@ struct CameraLock {
     Event Update(const CameraBasis& current, const Stick& stick, double thresholdDegrees) {
         if (!active) { active = true; basis = current; input = stick; return Started; }
         if (SameBasis(basis, current)) { basis = current; input = stick; return Followed; }
-        if (AngleDegrees(stick, input) > thresholdDegrees) { basis = current; input = stick; return Relocked; }
+        // 45/90 include the exact diagonal/cardinal, independent of acos rounding. 180 means release only.
+        if (thresholdDegrees < 180 && AngleDegrees(stick, input) + 1.e-7 >= thresholdDegrees) {
+            basis = current; input = stick; return Relocked;
+        }
         return Kept;
     }
     void Reset() { active = false; }
@@ -193,6 +206,14 @@ inline int Scheme() { const LONG s = gScheme; return s == 1 ? 1 : 0; }
 // Tick still stops when the stick is clearly past the game's +-500 bindings but no raw direction bit came through.
 inline volatile LONG gSuspended = 0;
 inline void SetSuspended(bool on) { InterlockedExchange(&gSuspended, on ? 1 : 0); }
+// Optional, activated by the player after a controller failure. DirectInput axes win unless this reports a sample.
+inline bool (*onBackupAxes)(bool right, int& x, int& y) = nullptr;
+// The pad can regain focus with different axes while the game has not yet run a tick.
+inline volatile LONG gMovementReset = 0;
+inline void ResetMovement() { InterlockedExchange(&gMovementReset, 1); }
+// Resolve digital input from the game after an intentionally ignored analog tilt.
+// Only required when the chosen dead zone overlaps the game's own axis bindings.
+inline uint32_t (*filterAxisEcho)(const uint8_t*, uint32_t, int, int) = nullptr;
 // Live pilot.ini modern_stick_run from the F5 menu (merge 2026-11-09): -1 = keep the value read at startup.
 inline volatile LONG gStickRunRequest = -1;
 inline void SetStickRun(int on) { InterlockedExchange(&gStickRunRequest, on ? 1 : 0); }
@@ -273,13 +294,21 @@ struct Runtime {
     unsigned releaseTicks = 0, blockTicks = 0;   // round 2: grace before a missing input / a guard drops the camera lock
     const char* loggedBlock = nullptr; unsigned blockLines = 0;   // fix 2026-11-11b: a guard that holds with a direction held is named in the log
 };
-constexpr unsigned kReleaseGrace = 4, kBlockGrace = 45;
+constexpr unsigned kBlockGrace = 45;
+inline void ResetDirection(Runtime& r) {
+    r.lock.Reset(); r.filter.engaged = false; r.releaseTicks = r.blockTicks = 0;
+    r.lastEvent = CameraLock::None;
+}
+inline bool KeepDirectionOnGap(Runtime& r) {
+    return r.lock.active && ++r.releaseTicks <= r.settings.releaseGrace;
+}
 inline Runtime& State() { static Runtime r; return r; }
 
 inline int IniInt(const Runtime& r, const char* key, int fallback) { return static_cast<int>(GetPrivateProfileIntA("pilot", key, fallback, r.ini.c_str())); }
 
 // joystick 0 lX/lY exactly as the game reads them for bio3.ini [Gamepad] Key1..Key4 (410090 -> 407D40 -> 407B10)
 inline bool ReadAnalog(const re3exe::Base& b, Runtime& r, int& lx, int& ly, const char** why) {
+    if (onBackupAxes && onBackupAxes(false, lx, ly)) return true;
     if (!r.analogCode) { *why = "code mismatch"; return false; }
     const auto* pad = *reinterpret_cast<const uint8_t* const*>(b + 0x1349c0);
     if (pad != r.pad) { r.pad = pad; r.manager = nullptr; r.managerOk = false;
@@ -304,6 +333,7 @@ inline bool ReadRightStick(const re3exe::Base& b, int& rx, int& ry) {
     auto& r = State();
     if (!r.initialized) return false;
     if (r.injectRFrames > 0) { rx = r.injectRX; ry = r.injectRY; return true; }
+    if (onBackupAxes && onBackupAxes(true, rx, ry)) return true;
     const auto* pad = *reinterpret_cast<const uint8_t* const*>(b + 0x1349c0);
     const auto* manager = Readable(pad, 0x1428) ? *reinterpret_cast<const uint8_t* const*>(pad + 0x1424) : nullptr;
     if (pad != r.rightPad || manager != r.rightManager) {
@@ -323,10 +353,8 @@ inline void Init(const re3exe::Base& b, const std::string& folder, Log log) {
     r.ini = folder + "\\pilot.ini"; r.stickFile = folder + "\\pilot.stick";
     if (gScheme < 0) InterlockedCompareExchange(&gScheme, IniInt(r, "control_scheme", 0) == 1 ? 1 : 0, -1);
     auto& s = r.settings;
-    s.turnRate = IniInt(r, "modern_turn_rate", 256); if (s.turnRate < 32) s.turnRate = 32; if (s.turnRate > 2048) s.turnRate = 2048;
-    s.deadzoneOn = IniInt(r, "modern_deadzone", 250); if (s.deadzoneOn < 50) s.deadzoneOn = 50; if (s.deadzoneOn > 900) s.deadzoneOn = 900;
-    s.deadzoneOff = s.deadzoneOn * 7 / 10;
-    s.lockAngle = IniInt(r, "modern_lock_angle", 180); if (s.lockAngle < 10) s.lockAngle = 10; if (s.lockAngle > 180) s.lockAngle = 180;
+    SetMovement(s, IniInt(r, "modern_lock_angle", 180), IniInt(r, "modern_deadzone", 250),
+                IniInt(r, "modern_turn_rate", 256), IniInt(r, "modern_release_grace", 4));
     s.analog = IniInt(r, "modern_analog", 1) != 0;
     s.stickRun = IniInt(r, "modern_stick_run", 0) != 0;
     s.turnAnimation = IniInt(r, "modern_turn_anim", 1) != 0;
@@ -345,9 +373,9 @@ inline void Init(const re3exe::Base& b, const std::string& folder, Log log) {
     if (!r.coreOk) log("MODERN_CONTROLS scheme=%d exe=%s DISABLED (stays tank): %s", Scheme(), exe, failed ? failed : "unknown exe");
     else log("MODERN_CONTROLS scheme=%d (pilot.ini control_scheme: 0 tank, 1 modern; live switch from the mod menu) exe=%s code verified; "
              "analog=%s%s%s (DIJOYSTATE joystick 0 lX/lY via [5349C0]+1424 -> +104, range +-1000; joysticks=%d) turn_rate=%d deadzone=%d "
-             "lock_angle=%d stick_run=%d turn_anim=%d%s", Scheme(), exe, analog ? "yes" : "no (", analog ? "" : why, analog ? "" : ") -> 8-direction digital",
+             "lock_angle=%d stick_run=%d turn_anim=%d release_grace=%u%s", Scheme(), exe, analog ? "yes" : "no (", analog ? "" : why, analog ? "" : ") -> 8-direction digital",
              r.managerOk ? *reinterpret_cast<const int32_t*>(r.manager + 0xa0d74) : 0, s.turnRate, s.deadzoneOn,
-             static_cast<int>(s.lockAngle), s.stickRun ? 1 : 0, s.turnAnimation ? 1 : 0, r.debug ? " debug=pilot.stick+MODERN_QA" : "");
+             static_cast<int>(s.lockAngle), s.stickRun ? 1 : 0, s.turnAnimation ? 1 : 0, s.releaseGrace, r.debug ? " debug=pilot.stick+MODERN_QA" : "");
     gSchemeLogged = Scheme();
 }
 
@@ -392,6 +420,7 @@ inline void Tick(const re3exe::Base& b, const std::string& folder, Log log) {
     if (const LONG run = InterlockedExchange(&gStickRunRequest, -1); run >= 0 && (run != 0) != r.settings.stickRun) {
         r.settings.stickRun = run != 0; log("MODERN_CONTROLS stick_run=%d (live switch)", r.settings.stickRun ? 1 : 0);
     }
+    if (gMovementReset && InterlockedExchange(&gMovementReset, 0)) ResetDirection(r);
     if (r.debug) DebugInput(b, r, log);
     if (r.injectRFrames > 0 && --r.injectRFrames == 0) log("MODERN_QA inject rstick end");
     const bool injecting = r.injectFrames > 0;
@@ -419,11 +448,28 @@ inline void Tick(const re3exe::Base& b, const std::string& folder, Log log) {
         r.lastSwallowed = true; r.filter.engaged = false; r.lock.Reset(); return;
     }
     r.lastSwallowed = false;
-    if (!(analog && r.filter.Update(lx, ly, r.settings, stick))) { if (!analog) r.filter.engaged = false; stick = FromRawBits(raw); }
+    bool axisEcho = false;
+    if (!(analog && r.filter.Update(lx, ly, r.settings, stick))) {
+        if (!analog) r.filter.engaged = false;
+        uint32_t digital = raw;
+        if (analog && !injecting && r.settings.deadzoneOn > 500 && filterAxisEcho && (raw & 0xf000))
+            digital = filterAxisEcho(r.manager, raw, lx, ly);
+        axisEcho = digital != raw;
+        stick = FromRawBits(digital);
+    }
     const uint32_t room = (static_cast<uint32_t>(At<uint16_t>(b, 0x661fa6)) << 16) | At<uint16_t>(b, 0x661fa8);
     if (room != r.room) { r.room = room; r.lock.Reset(); }
     if (!stick.active) {
-        if (r.lock.active && ++r.releaseTicks <= kReleaseGrace) return;   // a tick without pad bits at a cut is not a release
+        // Even when a tilted axis is ignored, the engine can emit a digital direction at +/-500.
+        // Clear only that movement, keeping menus, event input, aiming and all other keys native.
+        if (axisEcho && !Blocked(b)) {
+            uint32_t& held = At<uint32_t>(b, 0x65c864);
+            if (Classify(At<uint8_t>(b, 0x65cbf8), At<uint8_t>(b, 0x65cbf9), held) != Klass::Pass) {
+                held &= ~kDirectionMask;
+                At<uint32_t>(b, 0x65c868) &= ~kDirectionMask;
+            }
+        }
+        if (KeepDirectionOnGap(r)) return;
         if (r.debug && r.lock.active) log("MODERN_QA lock released (input released)");
         r.lock.Reset(); return;
     }
@@ -476,6 +522,12 @@ inline void Tick(const re3exe::Base& b, const std::string& folder, Log log) {
 }
 }  // namespace detail
 
+// F5 runs in the paused game task, between input ticks.
+inline void SetMovementOptions(int angle, int deadzone, int turn, int grace) {
+    auto& r = detail::State();
+    SetMovement(r.settings, angle, deadzone, turn, grace);
+    detail::ResetDirection(r);
+}
 // one call per input poll (mod_hooks.h AfterInputPoll); folder = the game folder (proxy.cpp root) (pilot.ini)
 inline void Tick(const re3exe::Base& base, const std::string& folder, Log log) { detail::Tick(base, folder, log); }
 inline bool ReadRightStick(const re3exe::Base& base, int& rx, int& ry) { return detail::ReadRightStick(base, rx, ry); }   // round 6

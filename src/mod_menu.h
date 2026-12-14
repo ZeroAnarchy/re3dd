@@ -41,6 +41,13 @@
 #include "mod_menu_exit.h"   // round 7
 
 namespace re3menu {
+// Pad diagnostics run on the game task. Recovery is serviced between menu polls,
+// never in a window callback. A successful refresh still needs a physical input.
+inline int (*onPadRecover)() = nullptr;
+inline int (*onPadHealth)() = nullptr;
+inline int (*onBackupSlot)() = nullptr;       // 0 = native, 1..4 = temporary XInput slot
+inline int (*onBackupValue)(int ofs) = nullptr;
+inline void (*onBackupRefresh)() = nullptr;
 // ---- merge points: wired by the orchestrator (other agents' modules), all null in this tree = harmless no-ops.
 // An option row whose setter is null is saved to pilot.ini and marked "after restart".
 inline void (*onReload)() = nullptr;                  // re3reload::Request (the "Reload weapon" key / pad button)
@@ -81,6 +88,7 @@ inline int armed = 0; inline DWORD suppressUntil = 0; inline bool padPrev[kModAc
 inline IDirect3DTexture9* capture = nullptr; inline UINT capW = 0, capH = 0; inline D3DFORMAT capFmt = D3DFMT_UNKNOWN;
 inline Gfx gfx; inline Menu menu;
 inline int optRunning[O_Count]{}; inline int optValue[O_Count]{};
+inline bool analogAllowed = true;
 inline unsigned opens = 0;
 inline std::string Ini() { return root + "\\pilot.ini"; }
 
@@ -144,10 +152,54 @@ inline const char* FindObjects() {
     return nullptr;
 }
 inline void* Slot(uint8_t* object, unsigned offset) { return (*reinterpret_cast<void***>(object))[offset / 4]; }
-inline int PadCount() { return diw ? *reinterpret_cast<int*>(diw + 0xa0d74) : 0; }
-inline int PadValue(int ofs) { return reinterpret_cast<DiwValueFn>(Slot(diw, 0x24))(diw, nullptr, ofs, 0); }
-inline int PadType(int ofs) { return reinterpret_cast<DiwValueFn>(Slot(diw, 0x30))(diw, nullptr, ofs, 0); }
-inline void PadRefresh() { reinterpret_cast<ThisFn>(Slot(diw, 0x50))(diw, nullptr); }
+inline int ActiveBackupSlot() {
+    const int slot = onBackupSlot && onBackupValue && onBackupRefresh ? onBackupSlot() : 0;
+    return slot >= 1 && slot <= 4 ? slot : 0;
+}
+// The device manager can change while the game task yields to the window
+// thread. Re-resolve before polling, even during the modal menu. Expensive
+// page checks are only needed on a pointer change. Never use a stale manager.
+inline int NativePadCount() {
+    if (!app) return 0;
+    auto* pad = *reinterpret_cast<uint8_t**>(gameBase + 0x1349c0);
+    if (!pad || pad != *reinterpret_cast<uint8_t**>(app + 0x100) ||
+        (pad != input && !re3modern::detail::Readable(pad, 0x1428)) ||
+        *reinterpret_cast<uintptr_t*>(pad) != gameBase + 0x10ac04) {
+        input = diw = nullptr;
+        return 0;
+    }
+    input = pad;
+    auto* manager = *reinterpret_cast<uint8_t**>(input + 0x1424);
+    if (!manager || (manager != diw && (!re3modern::detail::Readable(manager, 0x154) ||
+        !re3modern::detail::Readable(manager + 0xa0d74, 4))) ||
+        *reinterpret_cast<uintptr_t*>(manager) != gameBase + 0x10a7e4) {
+        diw = nullptr;
+        return 0;
+    }
+    diw = manager;
+    const int n = *reinterpret_cast<int*>(diw + 0xa0d74);
+    return n >= 0 && n <= 10 ? n : 0;
+}
+inline int PadCount() { return ActiveBackupSlot() ? 1 : NativePadCount(); }
+inline int PadValue(int ofs) {
+    if (ActiveBackupSlot()) return onBackupValue(ofs);
+    return diw ? reinterpret_cast<DiwValueFn>(Slot(diw, 0x24))(diw, nullptr, ofs, 0) : 0;
+}
+inline int PadType(int ofs) {
+    if (ActiveBackupSlot()) {
+        switch (KindOf(ofs)) {
+        case PadKind::Axis: return 3;
+        case PadKind::Pov: return 0x10;
+        case PadKind::Button: return 0x0c;
+        default: return 0;
+        }
+    }
+    return diw ? reinterpret_cast<DiwValueFn>(Slot(diw, 0x30))(diw, nullptr, ofs, 0) : 0;
+}
+inline void PadRefresh() {
+    if (ActiveBackupSlot()) onBackupRefresh();
+    else if (NativePadCount() > 0) reinterpret_cast<ThisFn>(Slot(diw, 0x50))(diw, nullptr);
+}
 // the game's own test (410090)
 inline bool PadActive(PadBind b) {
     if (!b.Valid() || PadCount() <= 0) return false;
@@ -162,7 +214,7 @@ inline void ApplySave(bool keyboard, bool pad) {
     if (keyboard) { reinterpret_cast<ThisFn>(gameBase + 0x5810)(app, nullptr); reinterpret_cast<ThisFn>(gameBase + 0x5760)(app, nullptr); }
     if (pad) {
         reinterpret_cast<ThisFn>(gameBase + 0x5a20)(app, nullptr);
-        if (PadCount() > 0) reinterpret_cast<ThisFn>(gameBase + 0x5940)(app, nullptr);
+        if (NativePadCount() > 0) reinterpret_cast<ThisFn>(gameBase + 0x5940)(app, nullptr);
         else {   // the game saves the pad section only with a pad (section = its name "Gamepad", GOG 509520): same text
             for (int a = 0; a < kActions; ++a) WritePrivateProfileStringA("Gamepad", kNative[a].ini, FormatPads(Native().pad[a]).c_str(), ".\\bio3.ini");
         }
@@ -177,10 +229,34 @@ inline bool InputHeld() { return *reinterpret_cast<uint32_t*>(gameBase + 0x65c85
 inline void ZeroPressed() { for (uint32_t rva : {0x65c85cu, 0x65c860u, 0x65c868u}) *reinterpret_cast<uint32_t*>(gameBase + rva) = 0; }
 inline unsigned RoomCode() { return (((*reinterpret_cast<uint16_t*>(gameBase + 0x661fa6) + 1) & 15) << 8) | (*reinterpret_cast<uint16_t*>(gameBase + 0x661fa8) & 0xff); }
 
+// If the player chose a dead zone above 50%, the game's digital axis bindings
+// can still produce directions while the stick is inside it. Filter those echoes
+// only in modern movement. Preserve keyboard and independent POV/button input.
+inline uint32_t FilterAxisEcho(const uint8_t* manager, uint32_t raw, int lx, int ly) {
+    if (!ready || !app || !manager || manager != diw || !re3modern::detail::Readable(manager + 0xa0d88, 256)) return raw;
+    const auto& binds = Native(); const auto* keys = manager + 0xa0d88;
+    for (int i = 0; i < 4; ++i) {
+        if (!(raw & kNative[i].raw)) continue;
+        bool fromStick = false, independent = false;
+        for (int key : binds.key[i]) if (key > 0 && key < 256 && (keys[key] & 0x80)) independent = true;
+        if (independent) continue;
+        for (PadBind p : binds.pad[i]) {
+            if (!p.Valid()) continue;
+            if (p.ofs == 0 || p.ofs == 4) {
+                const int axis = p.ofs == 0 ? lx : ly;
+                if (p.val > 0 ? axis > p.val : p.val < 0 && axis < p.val) fromStick = true;
+            } else if (p.ofs < 80 && PadActive(p)) independent = true;
+        }
+        if (fromStick && !independent) raw &= ~uint32_t(kNative[i].raw);
+    }
+    return raw;
+}
 // ---- options ----
 inline int Toggled(volatile LONG& counter) { return (InterlockedCompareExchange(&counter, 0, 0) & 1) ? 1 : 0; }
 inline int OptLiveValue(int id) {
     switch (id) {
+    case O_JillOutfit: return jillOutfitMode;
+    case O_JillHead: return jillAltHeadEnabled;
     case O_Enabled: return (desiredEnabled ? 1 : 0) ^ Toggled(toggleRequested);
     case O_Fps60: return (fps60Enabled ? 1 : 0) ^ Toggled(fps60ToggleRequested);
     default: return optValue[id];
@@ -197,6 +273,11 @@ inline void LoadOptions(bool startup) {
     optValue[O_Models] = key("models", 1) ? (key("characters", 1) ? 2 : 1) : 0;
     optValue[O_Scheme] = key("control_scheme", 0) ? (key("modern_stick_run", 0) ? 2 : 1) : 0;
     optValue[O_HitSounds] = key("hit_sounds", 1) ? (std::max)(0, (std::min)(200, key("hit_sound_volume", 100))) : 0;
+    optValue[O_WoundLimit] = re3wound::roomLimit(optValue[O_WoundLimit]);
+    optValue[O_CaseLimit] = re3extra::caseLimit(optValue[O_CaseLimit]);
+    if (startup) analogAllowed = key("modern_analog", 1) != 0;
+    for (int i = O_LockAngle; i <= O_ReleaseGrace; ++i)
+        optValue[i] = (std::max)(kOptions[i].lo, (std::min)(kOptions[i].hi, optValue[i]));
     optValue[O_BloodBright] = (std::max)(40, (std::min)(160, optValue[O_BloodBright]));
     optValue[O_BloodClear] = (std::max)(0, (std::min)(80, optValue[O_BloodClear]));   // release 1.50: blood_pool_transparency
     optValue[O_VoicePack] = voicePackIndex + 1;   // voice packs 2026-11-11: pilot.ini voice_pack=<folder> -> 0 original / pack number
@@ -218,8 +299,18 @@ inline Str OptBlocked(int id) {
     case O_WideSmooth: case O_WideSpeed: case O_WideDelay: return optValue[O_Widescreen] == 2 ? S_Count : S_NeedsFollow;
     case O_WidePeek: return optValue[O_Widescreen] ? S_Count : S_NeedsWide;
     case O_Models: case O_Effects: case O_HitSounds: return hd ? S_Count : S_NeedsHd;
+    case O_JillOutfit: return merce ? S_NotMerce : needModels;
+    case O_JillHead: return merce ? S_NotMerce : needModels!=S_Count ? needModels : jillStandardSelected() ? S_Count : S_NeedsStandard;
     case O_Fps60: case O_Motion: case O_Face: case O_Blood: case O_Fire: case O_Muzzle: case O_Cloud: case O_GpuModels: return needModels;
     case O_Slime: return needModels != S_Count ? needModels : optValue[O_GpuModels] ? S_Count : S_NeedsGpu;   // fx 2026-11-11e
+    case O_LockAngle: case O_Deadzone: case O_TurnRate: case O_ReleaseGrace:
+        if (!optValue[O_Scheme]) return S_NeedsModern;
+        return id == O_Deadzone && !analogAllowed ? S_NeedsAnalog : S_Count;
+    case O_CaseLimit: return needModels;
+    case O_WoundLimit: {
+        const auto blocked=OptBlocked(O_Wounds);
+        return blocked!=S_Count ? blocked : optValue[O_Wounds] ? S_Count : S_NeedsWounds;
+    }
     case O_Wounds: return needModels != S_Count ? needModels : models == 2 ? S_Count : S_NeedsEnemies;
     case O_Shadows: case O_FlashLight: case O_FireLight: case O_Leather: return needModels != S_Count ? needModels : optValue[O_GpuModels] ? S_Count : S_NeedsGpu;
     case O_ShadowEdges: case O_ShadowMasks: return needModels != S_Count ? needModels : !optValue[O_GpuModels] ? S_NeedsGpu : optValue[O_Shadows] ? S_Count : S_NeedsShadows;   // fix 2026-11-11d
@@ -235,8 +326,12 @@ inline OptStatus OptState(int id) {
     case O_Enabled: case O_Language: case O_Effects: case O_BloodBright: case O_BloodClear: return OptLive;
     case O_VoicePack: return voiceHooksReady && voiceDubReady ? OptLive : OptUnavailable;   // voice packs 2026-11-11: from the next clip load
     case O_Shadows: case O_FlashLight: case O_FireLight: case O_ShadowEdges: case O_ShadowMasks: case O_Leather: case O_Slime: return modelGpuEnabled ? OptLive : OptUnavailable;   // lighting round 2026-11-10 (GPU path of the HD models)   // r7 fx pages: nothing to install, always live
+    case O_JillOutfit: return !merce && modelActive && jillOutfitMask>1 && !modelParity ? OptLive : OptUnavailable;
+    case O_JillHead: return !merce && modelActive && jillAltHeadReady && !modelParity ? OptLive : OptUnavailable;
     case O_Fps60: return modelActive ? OptLive : OptUnavailable;
-    case O_Motion: case O_Wounds: return modelActive ? OptLive : OptRestart;   // fix 2026-11-11: wounds are a live switch (the shot hooks are always there)
+    case O_LockAngle: case O_Deadzone: case O_TurnRate: case O_ReleaseGrace: return OptLive;
+    case O_CaseLimit: return re3extra::installed ? OptLive : OptRestart;
+    case O_Motion: case O_Wounds: case O_WoundLimit: return modelActive ? OptLive : OptRestart;   // fix 2026-11-11: wounds are a live switch (the shot hooks are always there)
     case O_Blood: case O_Muzzle: case O_Cloud: case O_HitSounds: return optRunning[id] ? OptLive : OptRestart;
     case O_Fire: return optRunning[id] == 1 ? OptLive : OptRestart;   // fx 2026-11-11f: Original / HD only (fire_fx=2 is clamped to 1 at load)
     case O_PlayerMovies: return onSetPlayerMovies ? OptLive : OptRestart;   // live = from the next movie (none plays while open)
@@ -258,6 +353,11 @@ inline void OptSet(int id, int v) {
     const bool live = OptState(id) == OptLive;
     bool applied = false;
     switch (id) {
+    case O_JillOutfit: if (!live || (v && jillModeSlot(v)<0)) return; jillOutfitMode=v; applied=true; break;
+    case O_JillHead:
+        if (!live || !jillStandardSelected() || (v != 0 && v != 1)) return;
+        jillAltHeadEnabled = v != 0;
+        applied = true; break;
     case O_Enabled: if (before != v) InterlockedIncrement(&toggleRequested); applied = true; break;
     case O_Fps60: if (before != v) InterlockedIncrement(&fps60ToggleRequested); applied = true; break;   // fps60OnRealFrame writes fps60=
     case O_Motion: if (live) { modelMotionSmoothing = v != 0; applied = true; } break;
@@ -273,7 +373,24 @@ inline void OptSet(int id, int v) {
     case O_ShadowEdges: lightShadowEdges = (std::max)(0, (std::min)(2, v)); applied = true; break;   // fix 2026-11-11d
     case O_ShadowMasks: lightMaskShadowOn = v != 0; applied = true; break;   // fix 2026-11-11d   // r7 fx pages (fx_pages.h)
     case O_HitSounds: if (live) { sfxhits::config.enabled = v != 0; if (v) sfxhits::config.volumePct = (std::max)(0, (std::min)(200, v)); applied = true; } break;   // fix 2026-11-11: off / volume in one row
-    case O_Wounds: if (live) { modelWoundsEnabled = v != 0; applied = true; } break;
+    case O_Wounds: if (live) {
+        modelWoundsEnabled = v != 0;
+        if(!modelWoundsEnabled){re3wound::pendingHits.clear();trimRoomWounds();}
+        applied = true;
+    } break;
+    case O_LockAngle: case O_Deadzone: case O_TurnRate: case O_ReleaseGrace:
+        optValue[id] = v = (std::max)(o.lo, (std::min)(o.hi, v));
+        re3modern::SetMovementOptions(optValue[O_LockAngle], optValue[O_Deadzone], optValue[O_TurnRate], optValue[O_ReleaseGrace]);
+        applied = true;
+        break;
+    case O_CaseLimit:
+        v = re3extra::caseLimit(v);
+        if (live) { re3extra::setRestingLimit(v); applied = true; }
+        break;
+    case O_WoundLimit:
+        v = re3wound::roomLimit(v);
+        if(live){setRoomWoundLimit(v); applied=true;}
+        break;
     case O_BloodBright: re3extra::blood::poolBrightness = re3wound::bloodBrightness = float((std::max)(40, (std::min)(160, v))) / 100.f; applied = true; break;   // fx 2026-11-11e: wounds too
     case O_BloodClear: re3extra::blood::poolOpacity = 1.f - float((std::max)(0, (std::min)(80, v))) / 100.f; applied = true; break;   // release 1.50
     case O_Fire: if (optRunning[id] == 1 && v <= 1) { re3extra::fire::fireMode = unsigned(v); applied = true; } break;
@@ -444,18 +561,25 @@ struct GameHost : Host {
         if (m == ModReload && onReloadKeyChanged) onReloadKeyChanged(cfg.mod[m].vk);
     }
     bool PadPresent() override { return PadCount() > 0; }
-    int OptGet(int id) override { return OptLiveValue(id); }
+    int PadHealth() override { return onPadHealth ? onPadHealth() : Host::PadHealth(); }
+    int RecoverPad() override { return onPadRecover ? onPadRecover() : -1; }
+    int BackupSlot() override { return ActiveBackupSlot(); }
+    int OptGet(int id) override { return id == O_JillOutfit ? jillChoiceCurrent() : OptLiveValue(id); }
     int OptRunning(int id) override { return optRunning[id]; }
     OptStatus OptState(int id) override { return detail::OptState(id); }
     Str OptBlocked(int id) override { return detail::OptBlocked(id); }   // fix 2026-11-11
     Str OptReason(int id) override { return id == O_Fps60 ? S_NeedsModels : S_Unavailable; }
     // voice packs 2026-11-11: the voice-over row = original + every offered pack (pack.ini name, name_ru in a Russian menu)
-    int OptChoiceCount(int id) override { return id == O_VoicePack ? 1 + int(voicePacks.size()) : Host::OptChoiceCount(id); }
+    int OptChoiceCount(int id) override {
+        if (id == O_JillOutfit) return jillChoiceCount();
+        return id == O_VoicePack ? 1 + int(voicePacks.size()) : Host::OptChoiceCount(id);
+    }
     std::wstring OptChoiceText(int id, int v, bool ru) override {
+        if (id == O_JillOutfit) return Host::OptChoiceText(id, jillChoiceLabel(v), ru);
         if (id != O_VoicePack || v <= 0 || v > int(voicePacks.size())) return Host::OptChoiceText(id, v, ru);
         const auto& p = voicePacks[size_t(v - 1)].info; return ru && !p.nameRu.empty() ? p.nameRu : p.name;
     }
-    void OptSet(int id, int value) override { detail::OptSet(id, value); }
+    void OptSet(int id, int value) override { detail::OptSet(id, id == O_JillOutfit ? jillChoiceMode(value) : value); }
     bool NativeWindowAvailable() override { return !merce; }
     void OpenNativeWindow() override { nativeAfterClose = true; closeRequested = true; closeReason = "game settings window"; }
     void Close() override { closeRequested = true; closeReason = "closed"; }
@@ -503,10 +627,15 @@ inline void QaPadInject(DWORD now) {
     qaPadUntil = (now + DWORD((std::max)(10, (std::min)(ms, 5000)))) | 1;
     log("MENU_QA pad injection %d ms: %d=%d %d=%d %d=%d %d=%d", ms, qaPadOfs[0], qaPadValue[0], qaPadOfs[1], qaPadValue[1], qaPadOfs[2], qaPadValue[2], qaPadOfs[3], qaPadValue[3]);
 }
+inline uint8_t* scannedManager = nullptr;
+inline int scannedPads = 0, scannedBackup = 0;
 inline void PadScanInit() {
+    scannedPads = PadCount(); scannedManager = diw; scannedBackup = ActiveBackupSlot();
     char text[16] = "";
     GetPrivateProfileStringA("general", "dpadtoanalog", "", text, sizeof(text), ".\\goginput.ini");
-    padReader.Init(gamePad, !_stricmp(text, "TRUE") || !strcmp(text, "1"));
+    const bool mirror = scannedBackup ? _stricmp(text, "FALSE") != 0 && strcmp(text, "0") != 0 :
+                                        !_stricmp(text, "TRUE") || !strcmp(text, "1");
+    padReader.Init(gamePad, mirror);
     static std::string logged;
     if (padReader.Seen() != logged) {
         logged = padReader.Seen();
@@ -514,7 +643,28 @@ inline void PadScanInit() {
             padReader.HatSkipped() ? "not scanned (the d-pad arrives on lX/lY)" : "scanned");
     }
 }
-inline void PadPoll(DWORD now, bool baseline) { padReader.Poll(gamePad, menu, host, now, baseline, closeRequested); }
+inline void PadPoll(DWORD now, bool baseline) {
+    const bool recovered = !closeRequested && !baseline && menu.ServicePadRecovery(now);
+    const int count = PadCount();
+    if (recovered || count != scannedPads || diw != scannedManager || ActiveBackupSlot() != scannedBackup) {
+        PadScanInit();
+        baseline = true; // after a switch, held buttons must not trigger actions
+        menu.Invalidate();
+    }
+    padReader.Poll(gamePad, menu, host, now, baseline, closeRequested);
+    if(menu.CheckingPad() && count>0 && !baseline){
+        static const bool checkLog=GetPrivateProfileIntA("pilot","debug_warp",0,Ini().c_str())!=0 &&
+                                   GetPrivateProfileIntA("pilot","pad_test_log",0,Ini().c_str())!=0;
+        if(checkLog){
+            static DWORD next=0;
+            if(!next||int(now-next)>=0){
+                next=now+100;
+                unsigned btn=0;for(int k=0;k<12;++k)if(PadValue(48+k))btn|=1u<<k;
+                log("PAD_TEST backup=%d lx=%d ly=%d pov=%d buttons=%03x",ActiveBackupSlot(),PadValue(0),PadValue(4),PadValue(32),btn);
+            }
+        }
+    }
+}
 inline bool PadAnyActive() { return padReader.AnyActive(); }
 
 // ---- drawing ----
@@ -650,7 +800,7 @@ inline int Modal(void* display, void* edx, int argument) {
             const float key = onMenuView && onMenuView(top, rows) ? top * 1000.f + rows : -1.f;
             if (key != viewKey) { viewKey = key; menu.Invalidate(); }
         }
-        const bool animate = menu.Capturing() && now - lastDraw >= 40;
+        const bool animate = (menu.Capturing() || menu.CheckingPad()) && now - lastDraw >= 40;
         if (QaCaptureRequested(now)) qaCapture = true;
         if (first || menu.Dirty() || animate || qaCapture || now - lastDraw >= 500) {
             if (now - lastFlip < 15) { Sleep(1); continue; }
@@ -690,6 +840,10 @@ inline int Modal(void* display, void* edx, int argument) {
 }
 inline int __fastcall FlipHook(void* display, void* edx, int argument) {
     if (armed && !modal && !fps60Pass) { armed = 0; return Modal(display, edx, argument); }
+    // With HD models disabled the F7 flip hook isn't installed.
+    if (reinterpret_cast<uintptr_t>(flipNext) == gameBase + 0x10fe0) {
+        std::lock_guard<std::recursive_mutex> hold(mutex); re3shot::Flip();
+    }
     return flipNext(display, edx, argument);
 }
 
@@ -718,7 +872,7 @@ inline void MigratePadLayout() {
     const std::string ini = Ini();
     const int layout = int(GetPrivateProfileIntA("pilot", "pad_layout", 0, ini.c_str()));
     if (layout >= 3) return;
-    if (PadCount() <= 0) return;   // [Gamepad] is loaded only with a pad (405860): try again next run
+    if (NativePadCount() <= 0) return;   // [Gamepad] is loaded only with a pad (405860): try again next run
     const PadBind menuPad = cfg.mod[ModMenu].pad;
     int moved = 0, removed = 0;
     if (layout < 2) FreeMenuPad(Native(), menuPad, moved, removed);
@@ -753,11 +907,20 @@ inline void Install() {
         }
     }
     ready = why == nullptr;
+    if (ready) re3modern::filterAxisEcho = FilterAxisEcho;
     if (ready) {
         VerifyExit(merce ? "RE3_MERCE.exe" : "ResidentEvil3.exe");   // round 7: the exit rows' exe facts, a row is greyed when its bytes differ
         if (const char* accel = HookAccelerators()) log("MENU_ACCELERATORS not hooked: %s (Esc in the open menu may open the game's quit dialog)", accel);
         MigratePadLayout();
         RestoreClearedKeys();
+        // Don't take over an existing binding when upgrading from 1.50.
+        auto& shot = cfg.mod[ModScreenshot];
+        bool shotTaken = shot.vk && FindKey(Native(), DikFromVk(shot.vk)) >= 0;
+        for (int m = 0; m < kModActions; ++m) if (m != ModScreenshot && cfg.mod[m].vk == shot.vk) shotTaken = true;
+        if (shot.vk && shotTaken) {
+            log("MENU_KEY_CONFLICT screenshot_key=%d already assigned, off for this run", shot.vk);
+            shot.vk = 0;
+        }
         if (PadCount() > 0) {   // mod pad buttons a game action also uses ([Gamepad] of this pad is loaded now)
             ModBinding before[kModActions]; for (int m = 0; m < kModActions; ++m) before[m] = cfg.mod[m];
             PadConflict conflicts[kModActions]; const int n = ResolveModPadConflicts(Native(), cfg.mod, cfg.explicitPad, conflicts, kModActions);
@@ -767,7 +930,7 @@ inline void Install() {
         }
         for (int m = 0; m < kModActions; ++m) padPrev[m] = PadActive(cfg.mod[m].pad);
     }
-    char keys[256] = "";
+    char keys[64 * kModActions] = "";
     for (int m = 0; m < kModActions; ++m) {
         char part[64]; sprintf_s(part, "%s%s=%d/%s", m ? " " : "", kMod[m].keyIni, cfg.mod[m].vk, FormatPad(cfg.mod[m].pad).c_str()); strcat_s(keys, part);
     }
@@ -797,6 +960,7 @@ inline void Trigger(int m, const char* source) {
     case ModHd: InterlockedIncrement(&toggleRequested); break;
     case ModFps60: InterlockedIncrement(&fps60ToggleRequested); break;
     case ModReload: InterlockedExchange(&reloadRequest, 1); break;
+    case ModScreenshot: re3shot::Request(); break;
     default: break;
     }
 }

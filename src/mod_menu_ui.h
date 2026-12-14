@@ -37,7 +37,7 @@ enum Str {
     // voice packs 2026-11-11: the voice-over row without any pack in 3DD-Voice
     S_NoVoicePacks,
     // fix 2026-11-11d: the two shadow rows under "Dynamic shadows"
-    S_NeedsShadows, S_Count
+    S_NeedsShadows, S_NeedsStandard, S_NeedsWounds, S_NeedsModern, S_NeedsAnalog, S_Count
 };
 static const Text2 kStr[S_Count] = {
     {L"3DD MENU", L"\u041c\u0415\u041d\u042e 3DD"},
@@ -147,6 +147,10 @@ static const Text2 kStr[S_Count] = {
     {L"MOVEMENT", L"\u0414\u0412\u0418\u0416\u0415\u041d\u0418\u0415"},
     {L"no packs in 3DD-Voice", L"\u043d\u0435\u0442 \u043f\u0430\u043a\u0435\u0442\u043e\u0432 \u0432 3DD-Voice"},
     {L"needs dynamic shadows", L"\u043d\u0443\u0436\u043d\u044b \u0434\u0438\u043d\u0430\u043c\u0438\u0447\u0435\u0441\u043a\u0438\u0435 \u0442\u0435\u043d\u0438"},   // fix 2026-11-11d
+    {L"standard outfit only", L"\u0442\u043e\u043b\u044c\u043a\u043e \u0432 \u043e\u0431\u044b\u0447\u043d\u043e\u043c \u043a\u043e\u0441\u0442\u044e\u043c\u0435"},
+    {L"enable bullet wounds", L"\u0432\u043a\u043b\u044e\u0447\u0438\u0442\u0435 \u0440\u0430\u043d\u044b \u043e\u0442 \u043f\u0443\u043b\u044c"},
+    {L"Modern only", L"\u0442\u043e\u043b\u044c\u043a\u043e \u0441\u043e\u0432\u0440\u0435\u043c\u0435\u043d\u043d\u0430\u044f"},
+    {L"analog stick off", L"\u0430\u043d\u0430\u043b\u043e\u0433\u043e\u0432\u044b\u0439 \u0432\u0432\u043e\u0434 \u0432\u044b\u043a\u043b."},
 };
 inline const wchar_t* T(Str s, bool ru) { return ru ? kStr[s].ru : kStr[s].en; }
 
@@ -172,6 +176,7 @@ static const Text2 kModName[kModActions] = {
     {L"HD / original graphics", L"HD / \u043e\u0440\u0438\u0433\u0438\u043d\u0430\u043b\u044c\u043d\u0430\u044f \u0433\u0440\u0430\u0444\u0438\u043a\u0430"},
     {L"60 fps HD models on / off", L"60 \u043a/\u0441 HD-\u043c\u043e\u0434\u0435\u043b\u0435\u0439 \u0432\u043a\u043b./\u0432\u044b\u043a\u043b."},
     {L"Reload weapon", L"\u041f\u0435\u0440\u0435\u0437\u0430\u0440\u044f\u0434\u043a\u0430 \u043e\u0440\u0443\u0436\u0438\u044f"},
+    {L"Take screenshot", L"\u0421\u043d\u0438\u043c\u043e\u043a \u044d\u043a\u0440\u0430\u043d\u0430"},
 };
 
 // ================================================================== options (pilot.ini)
@@ -189,10 +194,10 @@ enum OptKind { OptBool, OptChoice, OptNumber };
 // hit_sounds + hit_sound_volume -> O_HitSounds (off, 10..200 %). New: O_BloodBright; the two lighting rows have a group of
 // their own; the wounds row sits with the blood (EFFECTS). Greyed rows: Host::OptBlocked.
 enum OptId {
-    O_Widescreen, O_WideSmooth, O_WideSpeed, O_WideDelay, O_WidePeek, O_Enabled, O_Models, O_Fps60, O_Motion, O_Face,
-    O_Shadows, O_ShadowEdges, O_ShadowMasks, O_FlashLight, O_FireLight, O_Leather, O_Wounds, O_Blood, O_BloodBright, O_BloodClear, O_Fire, O_Muzzle, O_Cloud, O_Slime, O_Effects, O_HitSounds, O_VoicePack,
+    O_Widescreen, O_WideSmooth, O_WideSpeed, O_WideDelay, O_WidePeek, O_Enabled, O_Models, O_JillOutfit, O_JillHead, O_Fps60, O_Motion, O_Face,
+    O_Shadows, O_ShadowEdges, O_ShadowMasks, O_FlashLight, O_FireLight, O_Leather, O_Wounds, O_WoundLimit, O_CaseLimit, O_Blood, O_BloodBright, O_BloodClear, O_Fire, O_Muzzle, O_Cloud, O_Slime, O_Effects, O_HitSounds, O_VoicePack,
     O_PlayerMovies, O_MovieFit, O_GpuModels, O_MovieRgb32, O_MovieSync, O_GlockKneel, O_DodgeAlways, O_Language,
-    O_PageCount, O_Scheme = O_PageCount, O_Count
+    O_PageCount, O_Scheme = O_PageCount, O_LockAngle, O_Deadzone, O_TurnRate, O_ReleaseGrace, O_Count
 };
 // label = the row; desc = what it does, shown in the footer while the row is selected (three lines at most);
 // zeroOff: a number row whose 0 reads "Off"
@@ -200,6 +205,18 @@ struct OptionDef { const char* key; int def; OptKind kind; Text2 label; int choi
 static const Text2 kFireChoices[2] = {{L"Original", L"\u041e\u0440\u0438\u0433\u0438\u043d\u0430\u043b"}, {L"HD", L"HD"}};   // fx 2026-11-11f: the "HD clips" choice is removed
 static const Text2 kShadowChoices[3] = {{L"Off", L"\u0412\u044b\u043a\u043b."}, {L"On the floor", L"\u041d\u0430 \u043f\u043e\u043b\u0443"}, {L"On the floor and on characters", L"\u041d\u0430 \u043f\u043e\u043b\u0443 \u0438 \u043d\u0430 \u043f\u0435\u0440\u0441\u043e\u043d\u0430\u0436\u0430\u0445"}};   // lighting round 2026-11-10
 static const Text2 kShadowEdgeChoices[3] = {{L"Endless floor", L"\u0411\u0435\u0441\u043a\u043e\u043d\u0435\u0447\u043d\u044b\u0439 \u043f\u043e\u043b"}, {L"Cut at the edge", L"\u041e\u0431\u0440\u0435\u0437\u0430\u0442\u044c \u0443 \u043a\u0440\u0430\u044f"}, {L"Cut, rest on walls", L"\u041e\u0431\u0440\u0435\u0437\u0430\u0442\u044c, \u043e\u0441\u0442\u0430\u0442\u043e\u043a \u043d\u0430 \u0441\u0442\u0435\u043d\u044b"}};   // fix 2026-11-11d
+static const Text2 kJillHeads[2] = {{L"Standard", L"\u041e\u0431\u044b\u0447\u043d\u0430\u044f"}, {L"Alternate", L"\u0410\u043b\u044c\u0442\u0435\u0440\u043d\u0430\u0442\u0438\u0432\u043d\u0430\u044f"}};
+static const Text2 kJillOutfits[9] = {
+    {L"Game selection", L"\u041a\u0430\u043a \u0432 \u0438\u0433\u0440\u0435"},
+    {L"Standard", L"\u041e\u0431\u044b\u0447\u043d\u044b\u0439"},
+    {L"1  Biker", L"1  \u0411\u0430\u0439\u043a\u0435\u0440\u0441\u043a\u0438\u0439"},
+    {L"2  S.T.A.R.S.", L"2  S.T.A.R.S."},
+    {L"3  White suit", L"3  \u0411\u0435\u043b\u044b\u0439 \u043a\u043e\u0441\u0442\u044e\u043c"},
+    {L"4  Police uniform", L"4  \u0424\u043e\u0440\u043c\u0430 \u043f\u043e\u043b\u0438\u0446\u0438\u0438"},
+    {L"5  Regina", L"5  \u0420\u0435\u0433\u0438\u043d\u0430"},
+    {L"6  Blue miniskirt", L"6  \u0421\u0438\u043d\u044f\u044f \u043c\u0438\u043d\u0438-\u044e\u0431\u043a\u0430"},
+    {L"7  Blue blouse", L"7  \u0421\u0438\u043d\u044f\u044f \u0431\u043b\u0443\u0437\u043a\u0430"},
+};
 static const Text2 kModelChoices[3] = {{L"Off", L"\u0412\u044b\u043a\u043b."}, {L"Jill, weapons, objects", L"\u0414\u0436\u0438\u043b\u043b, \u043e\u0440\u0443\u0436\u0438\u0435, \u043f\u0440\u0435\u0434\u043c\u0435\u0442\u044b"}, {L"All characters and enemies", L"\u0412\u0441\u0435 \u043f\u0435\u0440\u0441\u043e\u043d\u0430\u0436\u0438 \u0438 \u0432\u0440\u0430\u0433\u0438"}};
 static const Text2 kSchemeChoices[3] = {{L"Classic (tank)", L"\u041a\u043b\u0430\u0441\u0441\u0438\u043a\u0430 (\u0442\u0430\u043d\u043a)"}, {L"Modern", L"\u0421\u043e\u0432\u0440\u0435\u043c\u0435\u043d\u043d\u0430\u044f"}, {L"Modern, stick runs", L"\u0421\u043e\u0432\u0440\u0435\u043c\u0435\u043d\u043d\u0430\u044f, \u0431\u0435\u0433 \u0441\u0442\u0438\u043a\u043e\u043c"}};
 static const Text2 kWideChoices[3] = {{L"Off (4:3)", L"\u0412\u044b\u043a\u043b. (4:3)"}, {L"Crop, centred", L"\u041e\u0431\u0440\u0435\u0437\u043a\u0430 \u043f\u043e \u0446\u0435\u043d\u0442\u0440\u0443"},
@@ -238,6 +255,12 @@ static const OptionDef kOptions[O_Count] = {
     {"models", 2, OptChoice, {L"HD 3D models", L"HD-\u043c\u043e\u0434\u0435\u043b\u0438 (3D)"}, 3, kModelChoices, 0, 2, 1, S_GroupGraphics,
      {L"New detailed 3D models instead of the original low-polygon ones. \u201cJill, weapons, objects\u201d: only Jill, the weapons and the objects in the rooms; the other characters and the enemies stay original. \u201cAll\u201d: the other characters, the zombies, Nemesis and the other enemies as well. Off: the original models on the HD backgrounds.",
       L"\u041d\u043e\u0432\u044b\u0435 \u0434\u0435\u0442\u0430\u043b\u044c\u043d\u044b\u0435 3D-\u043c\u043e\u0434\u0435\u043b\u0438 \u0432\u043c\u0435\u0441\u0442\u043e \u043e\u0440\u0438\u0433\u0438\u043d\u0430\u043b\u044c\u043d\u044b\u0445 \u043d\u0438\u0437\u043a\u043e\u043f\u043e\u043b\u0438\u0433\u043e\u043d\u0430\u043b\u044c\u043d\u044b\u0445. \u00ab\u0414\u0436\u0438\u043b\u043b, \u043e\u0440\u0443\u0436\u0438\u0435, \u043f\u0440\u0435\u0434\u043c\u0435\u0442\u044b\u00bb \u2014 \u0442\u043e\u043b\u044c\u043a\u043e \u0414\u0436\u0438\u043b\u043b, \u043e\u0440\u0443\u0436\u0438\u0435 \u0438 \u043f\u0440\u0435\u0434\u043c\u0435\u0442\u044b \u0432 \u043a\u043e\u043c\u043d\u0430\u0442\u0430\u0445; \u043e\u0441\u0442\u0430\u043b\u044c\u043d\u044b\u0435 \u0433\u0435\u0440\u043e\u0438 \u0438 \u0432\u0440\u0430\u0433\u0438 \u043e\u0441\u0442\u0430\u044e\u0442\u0441\u044f \u043e\u0440\u0438\u0433\u0438\u043d\u0430\u043b\u044c\u043d\u044b\u043c\u0438. \u00ab\u0412\u0441\u0435\u00bb \u2014 \u0435\u0449\u0451 \u0438 \u043e\u0441\u0442\u0430\u043b\u044c\u043d\u044b\u0435 \u0433\u0435\u0440\u043e\u0438, \u0437\u043e\u043c\u0431\u0438, \u041d\u0435\u043c\u0435\u0437\u0438\u0441 \u0438 \u0434\u0440\u0443\u0433\u0438\u0435 \u0432\u0440\u0430\u0433\u0438. \u00ab\u0412\u044b\u043a\u043b.\u00bb \u2014 \u043e\u0440\u0438\u0433\u0438\u043d\u0430\u043b\u044c\u043d\u044b\u0435 \u043c\u043e\u0434\u0435\u043b\u0438 \u043d\u0430 HD-\u0444\u043e\u043d\u0430\u0445."}},
+    {"jill_outfit", 0, OptChoice, {L"Jill's outfit", L"\u041a\u043e\u0441\u0442\u044e\u043c \u0414\u0436\u0438\u043b\u043b"}, 9, kJillOutfits, 0, 8, 1, S_GroupGraphics,
+     {L"Change Jill's HD look when you close the menu. Numbers match the SPECIAL slots in New Game. Game selection follows the save or new game.",
+      L"\u041a\u043e\u0441\u0442\u044e\u043c \u0441\u043c\u0435\u043d\u0438\u0442\u0441\u044f \u043f\u0440\u0438 \u0437\u0430\u043a\u0440\u044b\u0442\u0438\u0438 \u043c\u0435\u043d\u044e. \u0426\u0438\u0444\u0440\u044b \u0441\u043e\u043e\u0442\u0432\u0435\u0442\u0441\u0442\u0432\u0443\u044e\u0442 SPECIAL \u0432 \u043d\u0430\u0447\u0430\u043b\u0435 \u043d\u043e\u0432\u043e\u0439 \u0438\u0433\u0440\u044b. \xab\u041a\u0430\u043a \u0432 \u0438\u0433\u0440\u0435\xbb \u0431\u0435\u0440\u0451\u0442 \u043a\u043e\u0441\u0442\u044e\u043c \u0438\u0437 \u0441\u043e\u0445\u0440\u0430\u043d\u0435\u043d\u0438\u044f \u0438\u043b\u0438 \u043d\u043e\u0432\u043e\u0439 \u0438\u0433\u0440\u044b."}},
+    {"jill_alt_head", 1, OptChoice, {L"Jill's head", L"\u0413\u043e\u043b\u043e\u0432\u0430 \u0414\u0436\u0438\u043b\u043b"}, 2, kJillHeads, 0, 1, 1, S_GroupGraphics,
+     {L"Choose Jill's head for the standard outfit. The selection also applies to in-game story scenes.",
+      L"\u041c\u0435\u043d\u044f\u0435\u0442 \u0433\u043e\u043b\u043e\u0432\u0443 \u0414\u0436\u0438\u043b\u043b \u0432 \u043e\u0431\u044b\u0447\u043d\u043e\u043c \u043a\u043e\u0441\u0442\u044e\u043c\u0435. \u0412\u044b\u0431\u043e\u0440 \u0434\u0435\u0439\u0441\u0442\u0432\u0443\u0435\u0442 \u0438 \u0432 \u0441\u044e\u0436\u0435\u0442\u043d\u044b\u0445 \u0441\u0446\u0435\u043d\u0430\u0445 \u043d\u0430 \u0434\u0432\u0438\u0436\u043a\u0435 \u0438\u0433\u0440\u044b."}},
     {"fps60", 1, OptBool, {L"60 frames per second (F7)", L"60 \u043a\u0430\u0434\u0440\u043e\u0432 \u0432 \u0441\u0435\u043a\u0443\u043d\u0434\u0443 (F7)"}, 0, nullptr, 0, 1, 1, S_GroupGraphics,
      {L"HD models move at 60 frames per second: in-between poses are drawn between the game's frames. The game itself still runs 30 times a second, so its speed does not change. Needs the HD 3D models.",
       L"HD-\u043c\u043e\u0434\u0435\u043b\u0438 \u0434\u0432\u0438\u0433\u0430\u044e\u0442\u0441\u044f \u0441 \u0447\u0430\u0441\u0442\u043e\u0442\u043e\u0439 60 \u043a\u0430\u0434\u0440\u043e\u0432 \u0432 \u0441\u0435\u043a\u0443\u043d\u0434\u0443: \u043c\u0435\u0436\u0434\u0443 \u043a\u0430\u0434\u0440\u0430\u043c\u0438 \u0438\u0433\u0440\u044b \u0440\u0438\u0441\u0443\u044e\u0442\u0441\u044f \u043f\u0440\u043e\u043c\u0435\u0436\u0443\u0442\u043e\u0447\u043d\u044b\u0435 \u043f\u043e\u0437\u044b. \u0421\u0430\u043c\u0430 \u0438\u0433\u0440\u0430 \u043f\u043e-\u043f\u0440\u0435\u0436\u043d\u0435\u043c\u0443 \u0441\u0447\u0438\u0442\u0430\u0435\u0442\u0441\u044f 30 \u0440\u0430\u0437 \u0432 \u0441\u0435\u043a\u0443\u043d\u0434\u0443 \u2014 \u0435\u0451 \u0441\u043a\u043e\u0440\u043e\u0441\u0442\u044c \u043d\u0435 \u043c\u0435\u043d\u044f\u0435\u0442\u0441\u044f. \u041d\u0443\u0436\u043d\u044b HD-\u043c\u043e\u0434\u0435\u043b\u0438."}},
@@ -262,11 +285,17 @@ static const OptionDef kOptions[O_Count] = {
      {L"Fire lights the scene: a soft flickering glow round flames, fireballs and explosions, warm light on the HD characters near them and on the floor. Off: the fire sprites alone.",
       L"\u041e\u0433\u043e\u043d\u044c \u043e\u0441\u0432\u0435\u0449\u0430\u0435\u0442 \u0441\u0446\u0435\u043d\u0443: \u043c\u044f\u0433\u043a\u043e\u0435 \u043c\u0435\u0440\u0446\u0430\u044e\u0449\u0435\u0435 \u0441\u0432\u0435\u0447\u0435\u043d\u0438\u0435 \u0432\u043e\u043a\u0440\u0443\u0433 \u043f\u043b\u0430\u043c\u0435\u043d\u0438, \u043e\u0433\u043d\u0435\u043d\u043d\u044b\u0445 \u0448\u0430\u0440\u043e\u0432 \u0438 \u0432\u0437\u0440\u044b\u0432\u043e\u0432, \u0442\u0451\u043f\u043b\u044b\u0439 \u0441\u0432\u0435\u0442 \u043d\u0430 HD-\u043f\u0435\u0440\u0441\u043e\u043d\u0430\u0436\u0430\u0445 \u0440\u044f\u0434\u043e\u043c \u0438 \u043d\u0430 \u043f\u043e\u043b\u0443. \u00ab\u0412\u044b\u043a\u043b.\u00bb \u2014 \u0442\u043e\u043b\u044c\u043a\u043e \u0441\u0430\u043c\u0438 \u0441\u043f\u0440\u0430\u0439\u0442\u044b \u043e\u0433\u043d\u044f."}},
     // fx 2026-11-11e: Leather materials (model_gpu.h LEATHER; pilot.ini leather_fx)
-    {"leather_fx", 1, OptBool, {L"Leather of Nemesis' suit", L"\u041a\u043e\u0436\u0430 \u043a\u043e\u0441\u0442\u044e\u043c\u0430 \u041d\u0435\u043c\u0435\u0437\u0438\u0441\u0430"}, 0, nullptr, 0, 1, 1, S_GroupLight,
-     {L"Nemesis' black suit looks like real leather: highlights that follow the folds, a fine grain, a sheen at glancing angles. Off: the flat look of earlier versions.",
-      L"\u0427\u0451\u0440\u043d\u044b\u0439 \u043a\u043e\u0441\u0442\u044e\u043c \u041d\u0435\u043c\u0435\u0437\u0438\u0441\u0430 \u0432\u044b\u0433\u043b\u044f\u0434\u0438\u0442 \u043a\u0430\u043a \u043d\u0430\u0441\u0442\u043e\u044f\u0449\u0430\u044f \u043a\u043e\u0436\u0430: \u0431\u043b\u0438\u043a\u0438 \u043f\u043e \u0441\u043a\u043b\u0430\u0434\u043a\u0430\u043c, \u043c\u0435\u043b\u043a\u043e\u0435 \u0437\u0435\u0440\u043d\u043e, \u043e\u0442\u0431\u043b\u0435\u0441\u043a \u043f\u043e\u0434 \u0441\u043a\u043e\u043b\u044c\u0437\u044f\u0449\u0438\u043c \u0443\u0433\u043b\u043e\u043c. \u00ab\u0412\u044b\u043a\u043b.\u00bb \u2014 \u043f\u043b\u043e\u0441\u043a\u0438\u0439 \u0432\u0438\u0434, \u043a\u0430\u043a \u0432 \u043f\u0440\u0435\u0436\u043d\u0438\u0445 \u0432\u0435\u0440\u0441\u0438\u044f\u0445."}},
+    {"leather_fx", 1, OptBool, {L"Leather costumes", L"\u041a\u043e\u0436\u0430 \u043a\u043e\u0441\u0442\u044e\u043c\u043e\u0432"}, 0, nullptr, 0, 1, 1, S_GroupLight,
+     {L"Adds fine grain and moving highlights to the black leather outfits worn by Nemesis and Regina.",
+      L"\u0414\u043e\u0431\u0430\u0432\u043b\u044f\u0435\u0442 \u043c\u0435\u043b\u043a\u0443\u044e \u0444\u0430\u043a\u0442\u0443\u0440\u0443 \u043a\u043e\u0436\u0438 \u0438 \u043f\u043e\u0434\u0432\u0438\u0436\u043d\u044b\u0435 \u0431\u043b\u0438\u043a\u0438 \u043f\u043e \u0441\u043a\u043b\u0430\u0434\u043a\u0430\u043c \u043d\u0430 \u0447\u0451\u0440\u043d\u044b\u0445 \u043a\u043e\u0441\u0442\u044e\u043c\u0430\u0445 \u041d\u0435\u043c\u0435\u0437\u0438\u0441\u0430 \u0438 \u0420\u0435\u0433\u0438\u043d\u044b."}},
     {"wounds", 1, OptBool, {L"Bullet wounds on enemies", L"\u0420\u0430\u043d\u044b \u043e\u0442 \u043f\u0443\u043b\u044c \u043d\u0430 \u0432\u0440\u0430\u0433\u0430\u0445"}, 0, nullptr, 0, 1, 1, S_GroupEffects,
      {L"Bullet hits leave wounds on HD enemies where the bullet struck.", L"\u041f\u043e\u043f\u0430\u0434\u0430\u043d\u0438\u044f \u043e\u0441\u0442\u0430\u0432\u043b\u044f\u044e\u0442 \u043d\u0430 HD-\u0432\u0440\u0430\u0433\u0430\u0445 \u0440\u0430\u043d\u044b \u0432 \u0442\u043e\u043c \u043c\u0435\u0441\u0442\u0435, \u043a\u0443\u0434\u0430 \u043f\u043e\u043f\u0430\u043b\u0430 \u043f\u0443\u043b\u044f."}},
+    {"wound_room_limit", re3wound::kDefaultRoomLimit, OptNumber, {L"Wound decals per room", L"\u041b\u0438\u043c\u0438\u0442 \u0440\u0430\u043d \u0432 \u043a\u043e\u043c\u043d\u0430\u0442\u0435"}, 0, nullptr, 0, re3wound::kMaxRoomLimit, 1, S_GroupEffects,
+     {L"All enemies share this limit. Entry and exit marks count separately. Older marks disappear first. Reduce the limit to improve performance. Set it to 0 to hide marks.",
+      L"\u041e\u0431\u0449\u0438\u0439 \u043b\u0438\u043c\u0438\u0442 \u0434\u043b\u044f \u0432\u0441\u0435\u0445 \u0432\u0440\u0430\u0433\u043e\u0432 \u0432 \u043a\u043e\u043c\u043d\u0430\u0442\u0435. \u0412\u0445\u043e\u0434 \u0438 \u0432\u044b\u0445\u043e\u0434 \u0441\u0447\u0438\u0442\u0430\u044e\u0442\u0441\u044f \u043e\u0442\u0434\u0435\u043b\u044c\u043d\u043e. \u0421\u043d\u0430\u0447\u0430\u043b\u0430 \u0438\u0441\u0447\u0435\u0437\u0430\u044e\u0442 \u0441\u0442\u0430\u0440\u044b\u0435 \u0441\u043b\u0435\u0434\u044b. \u0415\u0441\u043b\u0438 \u0438\u0433\u0440\u0430 \u0442\u043e\u0440\u043c\u043e\u0437\u0438\u0442, \u0443\u043c\u0435\u043d\u044c\u0448\u0438\u0442\u0435 \u043b\u0438\u043c\u0438\u0442. \u041f\u0440\u0438 \u043d\u0443\u043b\u0435 \u0441\u043b\u0435\u0434\u043e\u0432 \u043d\u0435\u0442."}},
+    {"casing_room_limit", 64, OptNumber, {L"Casings on the floor", L"\u0413\u0438\u043b\u044c\u0437\u044b \u043d\u0430 \u043f\u043e\u043b\u0443"}, 0, nullptr, 0, 64, 1, S_GroupEffects,
+     {L"Maximum number of spent casings left on the floor in a room. Older ones disappear first. At 0, casings still bounce and make a sound.",
+      L"\u0421\u043a\u043e\u043b\u044c\u043a\u043e \u0433\u0438\u043b\u044c\u0437 \u043e\u0441\u0442\u0430\u0451\u0442\u0441\u044f \u043d\u0430 \u043f\u043e\u043b\u0443 \u0432 \u043a\u043e\u043c\u043d\u0430\u0442\u0435. \u0421\u043d\u0430\u0447\u0430\u043b\u0430 \u0438\u0441\u0447\u0435\u0437\u0430\u044e\u0442 \u0441\u0430\u043c\u044b\u0435 \u0441\u0442\u0430\u0440\u044b\u0435. \u041f\u0440\u0438 \u043d\u0443\u043b\u0435 \u0433\u0438\u043b\u044c\u0437\u044b \u043f\u043e-\u043f\u0440\u0435\u0436\u043d\u0435\u043c\u0443 \u043e\u0442\u0441\u043a\u0430\u043a\u0438\u0432\u0430\u044e\u0442 \u043e\u0442 \u043f\u043e\u043b\u0430 \u0441\u043e \u0437\u0432\u0443\u043a\u043e\u043c."}},
     {"blood_fx", 1, OptBool, {L"HD blood", L"HD-\u043a\u0440\u043e\u0432\u044c"}, 0, nullptr, 0, 1, 1, S_GroupEffects,
      {L"Blood sprays at hits and pools under killed enemies in high resolution. Off: the original blood sprites.",
       L"\u0411\u0440\u044b\u0437\u0433\u0438 \u043a\u0440\u043e\u0432\u0438 \u043f\u0440\u0438 \u043f\u043e\u043f\u0430\u0434\u0430\u043d\u0438\u044f\u0445 \u0438 \u043b\u0443\u0436\u0438 \u043f\u043e\u0434 \u0443\u0431\u0438\u0442\u044b\u043c\u0438 \u0432\u0440\u0430\u0433\u0430\u043c\u0438 \u0432 \u0432\u044b\u0441\u043e\u043a\u043e\u043c \u0440\u0430\u0437\u0440\u0435\u0448\u0435\u043d\u0438\u0438. \u00ab\u0412\u044b\u043a\u043b.\u00bb \u2014 \u043e\u0440\u0438\u0433\u0438\u043d\u0430\u043b\u044c\u043d\u044b\u0435 \u0441\u043f\u0440\u0430\u0439\u0442\u044b \u043a\u0440\u043e\u0432\u0438."}},
@@ -329,7 +358,28 @@ static const OptionDef kOptions[O_Count] = {
     {"control_scheme", 0, OptChoice, {L"Control scheme", L"\u0421\u0445\u0435\u043c\u0430 \u0443\u043f\u0440\u0430\u0432\u043b\u0435\u043d\u0438\u044f"}, 3, kSchemeChoices, 0, 2, 1, S_GroupMove,
      {L"Classic: \u201cup\u201d walks where Jill faces, \u201cleft\u201d and \u201cright\u201d turn her on the spot, as in the original. Modern: she walks towards the side of the screen you push the stick or the arrows to; aiming stays as it is. \u201cStick runs\u201d: a full tilt of the stick also runs, without the run button.",
       L"\u00ab\u041a\u043b\u0430\u0441\u0441\u0438\u043a\u0430\u00bb: \u00ab\u0432\u043f\u0435\u0440\u0451\u0434\u00bb \u0432\u0435\u0434\u0451\u0442 \u0442\u0443\u0434\u0430, \u043a\u0443\u0434\u0430 \u0441\u043c\u043e\u0442\u0440\u0438\u0442 \u0414\u0436\u0438\u043b\u043b, \u00ab\u0432\u043b\u0435\u0432\u043e\u00bb \u0438 \u00ab\u0432\u043f\u0440\u0430\u0432\u043e\u00bb \u043f\u043e\u0432\u043e\u0440\u0430\u0447\u0438\u0432\u0430\u044e\u0442 \u0435\u0451 \u043d\u0430 \u043c\u0435\u0441\u0442\u0435 \u2014 \u043a\u0430\u043a \u0432 \u043e\u0440\u0438\u0433\u0438\u043d\u0430\u043b\u0435. \u00ab\u0421\u043e\u0432\u0440\u0435\u043c\u0435\u043d\u043d\u0430\u044f\u00bb: \u043e\u043d\u0430 \u0438\u0434\u0451\u0442 \u0432 \u0442\u0443 \u0441\u0442\u043e\u0440\u043e\u043d\u0443 \u044d\u043a\u0440\u0430\u043d\u0430, \u043a\u0443\u0434\u0430 \u043d\u0430\u043a\u043b\u043e\u043d\u0451\u043d \u0441\u0442\u0438\u043a \u0438\u043b\u0438 \u043d\u0430\u0436\u0430\u0442\u0430 \u0441\u0442\u0440\u0435\u043b\u043a\u0430; \u043f\u0440\u0438\u0446\u0435\u043b\u0438\u0432\u0430\u043d\u0438\u0435 \u043f\u0440\u0435\u0436\u043d\u0435\u0435. \u00ab\u0411\u0435\u0433 \u0441\u0442\u0438\u043a\u043e\u043c\u00bb \u2014 \u0435\u0449\u0451 \u0438 \u0431\u0435\u0433 \u043f\u0440\u0438 \u043f\u043e\u043b\u043d\u043e\u043c \u043d\u0430\u043a\u043b\u043e\u043d\u0435 \u0441\u0442\u0438\u043a\u0430, \u0431\u0435\u0437 \u043a\u043d\u043e\u043f\u043a\u0438 \u0431\u0435\u0433\u0430."}},
+    {"modern_lock_angle", 180, OptNumber, {L"Direction after camera change", L"\u041d\u0430\u043f\u0440\u0430\u0432\u043b\u0435\u043d\u0438\u0435 \u043f\u0440\u0438 \u0441\u043c\u0435\u043d\u0435 \u043a\u0430\u043c\u0435\u0440\u044b"}, 0, nullptr, 10, 180, 1, S_GroupMove,
+     {L"Keep moving in the same direction when the camera changes. Release the controls or change direction by the chosen angle to follow the new view.",
+      L"\u041f\u043e\u0441\u043b\u0435 \u0441\u043c\u0435\u043d\u044b \u043a\u0430\u043c\u0435\u0440\u044b \u043f\u0435\u0440\u0441\u043e\u043d\u0430\u0436 \u0438\u0434\u0451\u0442 \u0432 \u043f\u0440\u0435\u0436\u043d\u0435\u043c \u043d\u0430\u043f\u0440\u0430\u0432\u043b\u0435\u043d\u0438\u0438. \u0427\u0442\u043e\u0431\u044b \u043f\u0435\u0440\u0435\u0439\u0442\u0438 \u043d\u0430 \u043d\u043e\u0432\u044b\u0439 \u0440\u0430\u043a\u0443\u0440\u0441, \u043e\u0442\u043f\u0443\u0441\u0442\u0438\u0442\u0435 \u0443\u043f\u0440\u0430\u0432\u043b\u0435\u043d\u0438\u0435 \u0438\u043b\u0438 \u0438\u0437\u043c\u0435\u043d\u0438\u0442\u0435 \u043d\u0430\u043f\u0440\u0430\u0432\u043b\u0435\u043d\u0438\u0435 \u043d\u0430 \u0432\u044b\u0431\u0440\u0430\u043d\u043d\u044b\u0439 \u0443\u0433\u043e\u043b."}},
+    {"modern_deadzone", 250, OptNumber, {L"Left stick dead zone", L"\u041c\u0451\u0440\u0442\u0432\u0430\u044f \u0437\u043e\u043d\u0430 \u043b\u0435\u0432\u043e\u0433\u043e \u0441\u0442\u0438\u043a\u0430"}, 0, nullptr, 50, 900, 10, S_GroupMove,
+     {L"How far you need to tilt the stick to move. Increase this if the character moves on its own. The default is 25%.",
+      L"\u041d\u0430\u0441\u043a\u043e\u043b\u044c\u043a\u043e \u043d\u0443\u0436\u043d\u043e \u043e\u0442\u043a\u043b\u043e\u043d\u0438\u0442\u044c \u0441\u0442\u0438\u043a, \u0447\u0442\u043e\u0431\u044b \u043d\u0430\u0447\u0430\u0442\u044c \u0434\u0432\u0438\u0436\u0435\u043d\u0438\u0435. \u0423\u0432\u0435\u043b\u0438\u0447\u044c\u0442\u0435 \u0437\u043d\u0430\u0447\u0435\u043d\u0438\u0435, \u0435\u0441\u043b\u0438 \u043f\u0435\u0440\u0441\u043e\u043d\u0430\u0436 \u0434\u0432\u0438\u0433\u0430\u0435\u0442\u0441\u044f \u0441\u0430\u043c. \u041f\u043e \u0443\u043c\u043e\u043b\u0447\u0430\u043d\u0438\u044e 25%."}},
+    {"modern_turn_rate", 256, OptNumber, {L"Turn speed", L"\u0421\u043a\u043e\u0440\u043e\u0441\u0442\u044c \u0440\u0430\u0437\u0432\u043e\u0440\u043e\u0442\u0430"}, 0, nullptr, 32, 2048, 32, S_GroupMove,
+     {L"How fast the character turns to face a new direction. The default is 256. At 512 the character turns twice as fast.",
+      L"\u041a\u0430\u043a \u0431\u044b\u0441\u0442\u0440\u043e \u043f\u0435\u0440\u0441\u043e\u043d\u0430\u0436 \u043f\u043e\u0432\u043e\u0440\u0430\u0447\u0438\u0432\u0430\u0435\u0442\u0441\u044f \u043f\u0440\u0438 \u0441\u043c\u0435\u043d\u0435 \u043d\u0430\u043f\u0440\u0430\u0432\u043b\u0435\u043d\u0438\u044f. \u041f\u043e \u0443\u043c\u043e\u043b\u0447\u0430\u043d\u0438\u044e 256. \u041f\u0440\u0438 \u0437\u043d\u0430\u0447\u0435\u043d\u0438\u0438 512 \u0440\u0430\u0437\u0432\u043e\u0440\u043e\u0442 \u0432\u0434\u0432\u043e\u0435 \u0431\u044b\u0441\u0442\u0440\u0435\u0435."}},
+    {"modern_release_grace", 4, OptNumber, {L"Direction hold after release", L"\u0423\u0434\u0435\u0440\u0436\u0430\u043d\u0438\u0435 \u043f\u043e\u0441\u043b\u0435 \u043e\u0442\u043f\u0443\u0441\u043a\u0430\u043d\u0438\u044f"}, 0, nullptr, 0, 4, 1, S_GroupMove,
+     {L"How many game ticks to remember the previous camera after you release the controls. Choose 0 to use the new angle immediately. Movement stops on release.",
+      L"\u0421\u043a\u043e\u043b\u044c\u043a\u043e \u0442\u0430\u043a\u0442\u043e\u0432 \u043f\u043e\u043c\u043d\u0438\u0442\u044c \u043f\u0440\u0435\u0436\u043d\u0438\u0439 \u0440\u0430\u043a\u0443\u0440\u0441 \u043f\u043e\u0441\u043b\u0435 \u043e\u0442\u043f\u0443\u0441\u043a\u0430\u043d\u0438\u044f \u0441\u0442\u0438\u043a\u0430 \u0438\u043b\u0438 \u043a\u043d\u043e\u043f\u043a\u0438. \u041f\u0440\u0438 \u043d\u0443\u043b\u0435 \u043d\u043e\u0432\u044b\u0439 \u0440\u0430\u043a\u0443\u0440\u0441 \u043f\u0440\u0438\u043c\u0435\u043d\u044f\u0435\u0442\u0441\u044f \u0441\u0440\u0430\u0437\u0443. \u0421\u0430\u043c \u043f\u0435\u0440\u0441\u043e\u043d\u0430\u0436 \u043e\u0441\u0442\u0430\u043d\u0430\u0432\u043b\u0438\u0432\u0430\u0435\u0442\u0441\u044f \u0431\u0435\u0437 \u0437\u0430\u0434\u0435\u0440\u0436\u043a\u0438."}},
 };
+// Presets are for navigation. Preserve custom INI values until the player changes the row.
+template<size_t N> inline int StepPreset(const int (&values)[N], int current, bool left, bool wrap) {
+    if (left) {
+        for (size_t i = N; i > 0; --i) if (values[i - 1] < current) return values[i - 1];
+        return current;
+    }
+    for (int value : values) if (value > current) return value;
+    return wrap ? values[0] : current;
+}
 enum OptStatus { OptLive, OptRestart, OptNextMovie, OptUnavailable };
 
 // what the menu needs from the game (mod_menu.h) or from the offline test
@@ -340,6 +390,9 @@ struct Host {
     virtual void CommitNative(bool keyboard, bool pad) = 0; // apply to the game + save bio3.ini
     virtual void CommitMod(int m) = 0;                      // save pilot.ini
     virtual bool PadPresent() = 0;
+    virtual int PadHealth() { return PadPresent() ? 3 : 0; }
+    virtual int RecoverPad() { return -1; }
+    virtual int BackupSlot() { return 0; }
     virtual int OptGet(int id) = 0;                         // current value
     virtual int OptRunning(int id) = 0;                     // value this run started with / runs with
     virtual OptStatus OptState(int id) = 0;
@@ -560,16 +613,18 @@ private:
 };
 
 // ================================================================== the menu
+#include "mod_pad_diagnostics.h"
 enum Nav { NavNone, NavUp, NavDown, NavLeft, NavRight, NavOk, NavBack, NavClear, NavClose, NavPrevPage, NavNextPage, NavHome, NavEnd, NavPageUp, NavPageDown };
 
 class Menu {
 public:
-    enum Page { PMain, PControls, POptions, kPages };
+    enum Page { PMain, PControls, POptions, PPadTest, kPages };
     bool ru = false;
 
     void Open(Host* h, bool russian) {
         host = h; ru = russian; page = PMain; for (auto& c : cursor) c = 0; for (auto& s : scroll) s = 0;
         col = 0; capture = CapNone; status.clear(); confirmReset = -1; dirty = true;
+        padTest = PadTest{}; padRecovery = false;
     }
     bool Dirty() const { return dirty; }
     void Invalidate() { dirty = true; }
@@ -577,6 +632,29 @@ public:
     bool Capturing() const { return capture != CapNone; }
     bool CapturingKeyboard() const { return capture == CapKey; }
     bool CapturingPad() const { return capture == CapPad; }
+    bool CheckingPad() const { return page == PPadTest; }
+    const PadTest& TestState() const { return padTest; }
+    void ReadPadTest(PadSource& src, bool mirror, DWORD now) {
+        padTest.Read(src, *host, mirror, now);
+        if (padTest.Back(now)) BackFromPadTest();
+    }
+    // OnKeyDown can run on the window thread. Service the request only
+    // in the game's menu loop, before refreshing the native pad.
+    bool ServicePadRecovery(DWORD now) {
+        if (!padRecovery) return false;
+        padRecovery = false;
+        const int before = host->BackupSlot();
+        const int result = host->RecoverPad();
+        const int after = host->BackupSlot();
+        padTest = PadTest{};
+        if (after && after != before)
+            SetStatus(ru ? L"\u0412\u0440\u0435\u043c\u0435\u043d\u043d\u043e \u0432\u043a\u043b\u044e\u0447\u0451\u043d XInput. \u041e\u0442\u043f\u0443\u0441\u0442\u0438\u0442\u0435 \u043a\u043d\u043e\u043f\u043a\u0438 \u0438 \u043f\u0440\u043e\u0432\u0435\u0440\u044c\u0442\u0435 \u0432\u0432\u043e\u0434." :
+                           L"Temporary XInput enabled. Release the buttons and check the input.", now);
+        else if (before && !after && result == 1)
+            SetStatus(ru ? L"\u0412\u043e\u0437\u0432\u0440\u0430\u0442 \u043a \u043e\u0431\u044b\u0447\u043d\u043e\u043c\u0443 \u0432\u0432\u043e\u0434\u0443. \u041f\u0440\u043e\u0432\u0435\u0440\u044c\u0442\u0435 \u043a\u043d\u043e\u043f\u043a\u0438." : L"Back to native input. Test the buttons.", now);
+        else SetStatus(RestorePadResult(ru, result), now, result <= 0);
+        return true;
+    }
     Page CurrentPage() const { return page; }
     int CursorRow() const { return cursor[page]; }   // test hook (round 6: pad tests)
     // test hooks (round 7: exit rows): the row waiting for its second press (-1 none), the selected row greyed, rows of
@@ -614,11 +692,17 @@ public:
         case VK_NEXT: n = NavPageDown; break;
         default: break;
         }
+        if (CheckingPad()) {
+            if (n == NavClose) host->Close();
+            else if (n == NavBack) BackFromPadTest();
+            else if (n == NavOk) padRecovery = true;
+            return;
+        }
         if (n != NavNone) Do(n, now);
     }
     // a pad input became active (raw), with its fixed menu meaning (nav); the menu button closes / cancels
     void OnPad(PadBind raw, Nav nav, DWORD now) {
-        if (!host) return;
+        if (!host || CheckingPad()) return;
         if (capture == CapPad) { CapturePad(raw, now); return; }
         if (capture == CapKey) return;
         if (nav != NavNone) Do(nav, now);
@@ -647,7 +731,7 @@ public:
         // title
         const float margin = 34 * s, tx = px0 + margin, ty = py0 + 26 * s;
         float w = g.Text(T(S_Menu, ru), tx, ty, 40 * s, kAccentText, 0, 0, true);
-        const wchar_t* pageName = page == PControls ? T(S_PageControls, ru) : page == POptions ? T(S_PageOptions, ru) : nullptr;
+        const wchar_t* pageName = page == PControls ? T(S_PageControls, ru) : page == POptions ? T(S_PageOptions, ru) : CheckingPad() ? TestPadText(ru) : nullptr;
         if (pageName) { w += g.Text(L"  \u2022  ", tx + w, ty, 40 * s, kDim, 0, 0, true); g.Text(pageName, tx + w, ty, 40 * s, kWhite, 0, 0, true); }
         g.Text(T(S_Paused, ru), px1 - margin, ty + 12 * s, 24 * s, kDim, 2);
         const float listTop = py0 + 104 * s;
@@ -660,6 +744,10 @@ public:
             const Str captureHint = captureRow.type == RowMod ? S_HintCaptureMod : S_HintCapture;
             if (capture == CapKey) swprintf_s(hint, T(captureHint, ru), L"Esc");
             else if (capture == CapPad) { const std::wstring pad = PadMenuName(); swprintf_s(hint, T(captureHint, ru), pad.empty() ? L"Esc" : (L"Esc / " + pad).c_str()); }
+            else if (CheckingPad()) wcscpy_s(hint, ru ? L"Enter \u2014 \u0432\u043e\u0441\u0441\u0442\u0430\u043d\u043e\u0432\u0438\u0442\u044c \u0433\u0435\u0439\u043c\u043f\u0430\u0434     Esc \u0438\u043b\u0438 \u0443\u0434\u0435\u0440\u0436\u0430\u043d\u0438\u0435 B / \u041a\u0440\u0443\u0433 (1 \u0441) \u2014 \u043d\u0430\u0437\u0430\u0434" :
+                                                           L"Enter \u2014 restore gamepad     Esc or hold B / Circle (1s) \u2014 back");
+            else if (page == PControls && (rows[size_t(cursor[page])].type == RowButton || rows[size_t(cursor[page])].type == RowLink))
+                wcscpy_s(hint, ru ? L"Enter / A \u2014 \u0432\u044b\u0431\u043e\u0440     Esc / B \u2014 \u043d\u0430\u0437\u0430\u0434" : L"Enter / A \u2014 select     Esc / B \u2014 back");
             else if (page == PControls && rows[size_t(cursor[page])].type != RowOption) wcscpy_s(hint, T(S_HintControls, ru));
             else if (page != PMain) swprintf_s(hint, T(S_HintOptions, ru), closeName.c_str());
             else swprintf_s(hint, T(S_HintMain, ru), closeName.c_str());
@@ -672,6 +760,7 @@ public:
             }
         }
         // rows
+        if (CheckingPad()) { padTest.Draw(g, ru, px0 + margin, listTop, pw - 2*margin, s, now); return; }
         float top = listTop;
         if (page == PControls) ColumnX(px0, pw, margin);   // fix 2026-11-11: the column titles sit on the headings of the key rows (the scheme row comes first)
         const int visible = (std::max)(3, int((footTop - 12 * s - top) / rowH));
@@ -730,7 +819,7 @@ public:
                 const bool exitRow = r.type == RowLink && (r.id == LinkExitTitle || r.id == LinkExitDesktop);
                 g.Text(r.label, px0 + margin + 8 * s, cy, text, labelColor, 0, exitRow ? pw * 0.38f : pw * 0.6f);
                 if (r.type == RowLink && r.id == LinkNative) g.Text(r.disabled ? T(S_NotMerce, ru) : T(S_MainNativeNote, ru), px1 - margin, cy + (text - smallPx) * 0.6f, smallPx, kDim, 2, pw * 0.36f);
-                if (r.type == RowLink && (r.id == LinkControls || r.id == LinkOptions)) g.Text(L"\u203a", px1 - margin, cy, text, sel ? kWhite : kDim, 2);
+                if (r.type == RowLink && (r.id == LinkControls || r.id == LinkOptions || r.id == LinkPadTest)) g.Text(L"\u203a", px1 - margin, cy, text, sel ? kWhite : kDim, 2);
                 if (exitRow && r.disabled) g.Text(T(ExitBlocked(r.id), ru), px1 - margin, cy + (text - smallPx) * 0.6f, smallPx, kDim, 2, pw * 0.36f);
                 if (confirmReset == i) g.Text(T(exitRow ? ExitConfirm(r.id) : S_PressAgain, ru), px1 - margin, cy + (text - smallPx) * 0.6f, smallPx, kOrange, 2, exitRow ? pw * 0.56f : pw * 0.36f);
             }
@@ -745,7 +834,7 @@ public:
 private:
     enum RowType { RowHeader, RowLink, RowNative, RowMod, RowOption, RowButton };
     enum LinkId { LinkControls, LinkOptions, LinkNative, LinkResetAll, LinkClose, LinkResetControls, LinkResetOptions, LinkBack,
-                  LinkExitTitle, LinkExitDesktop };   // round 7
+                  LinkExitTitle, LinkExitDesktop, LinkPadTest, LinkPadRestore };
     enum CaptureMode { CapNone, CapKey, CapPad };
     struct Row { RowType type; int id; std::wstring label; bool selectable, disabled; };
     static constexpr DWORD kAccent = 0xffb3262bu, kAccentText = 0xffe0464bu, kSelect = 0xe0531418u, kWhite = 0xffffffffu, kText = 0xffd6d6d6u,
@@ -754,6 +843,10 @@ private:
     CaptureMode capture = CapNone; DWORD captureStart = 0; int confirmReset = -1;
     std::wstring status; DWORD statusUntil = 0; bool statusWarn = false; bool dirty = true;
     std::vector<Row> rows; float colX[3]{};
+    PadTest padTest; bool padRecovery = false;
+    void BackFromPadTest() {
+        page = PControls; padRecovery = false; confirmReset = -1; status.clear(); dirty = true;
+    }
 
     void ColumnX(float px0, float pw, float margin) { colX[0] = px0 + margin + pw * 0.006f; colX[1] = px0 + pw * 0.40f; colX[2] = px0 + pw * 0.70f; }
     std::wstring MenuOpenName() {
@@ -776,6 +869,20 @@ private:
         case RowLink: case RowButton:
             switch (r.id) {
             case LinkControls: return T(S_DescControls, ru);
+            case LinkPadTest: return ru ? L"\u041f\u0440\u043e\u0432\u0435\u0440\u044c\u0442\u0435 \u0441\u0442\u0438\u043a\u0438, \u043a\u0440\u0435\u0441\u0442\u043e\u0432\u0438\u043d\u0443 \u0438 \u043a\u043d\u043e\u043f\u043a\u0438 \u043f\u043e \u043e\u0442\u0434\u0435\u043b\u044c\u043d\u043e\u0441\u0442\u0438 \u0438\u043b\u0438 \u0432\u043c\u0435\u0441\u0442\u0435. \u041d\u0430\u0437\u043d\u0430\u0447\u0435\u043d\u0438\u044f \u0441\u043e\u0445\u0440\u0430\u043d\u044f\u0442\u0441\u044f \u0431\u0435\u0437 \u0438\u0437\u043c\u0435\u043d\u0435\u043d\u0438\u0439." :
+                                         L"Test the sticks, D-pad and buttons individually or together. Your bindings stay unchanged.";
+            case LinkPadRestore:
+                if (!CheckingPad() && host->BackupSlot()) return ru ?
+                    L"\u0412\u043a\u043b\u044e\u0447\u0451\u043d \u0432\u0440\u0435\u043c\u0435\u043d\u043d\u044b\u0439 \u0440\u0435\u0436\u0438\u043c XInput. \u0412\u044b\u0431\u0435\u0440\u0438\u0442\u0435 \u044d\u0442\u043e\u0442 \u043f\u0443\u043d\u043a\u0442 \u0435\u0449\u0451 \u0440\u0430\u0437 \u0434\u043b\u044f \u0432\u043e\u0437\u0432\u0440\u0430\u0442\u0430 \u043a \u043e\u0431\u044b\u0447\u043d\u043e\u043c\u0443 \u0432\u0432\u043e\u0434\u0443." :
+                    L"Temporary XInput is active. Select this option again to return to native input.";
+                if (!CheckingPad()) return ru ?
+                    L"\u0415\u0441\u043b\u0438 \u0433\u0435\u0439\u043c\u043f\u0430\u0434 \u043f\u0435\u0440\u0435\u0441\u0442\u0430\u043b \u043e\u0442\u0432\u0435\u0447\u0430\u0442\u044c, \u043f\u043e\u043f\u0440\u043e\u0431\u0443\u0439\u0442\u0435 \u0432\u043e\u0441\u0441\u0442\u0430\u043d\u043e\u0432\u0438\u0442\u044c \u0432\u0432\u043e\u0434. \u0414\u043b\u044f \u0435\u0434\u0438\u043d\u0441\u0442\u0432\u0435\u043d\u043d\u043e\u0433\u043e \u0434\u043e\u0441\u0442\u0443\u043f\u043d\u043e\u0433\u043e \u0433\u0435\u0439\u043c\u043f\u0430\u0434\u0430 XInput \u0438\u0433\u0440\u0430 \u0432\u0440\u0435\u043c\u0435\u043d\u043d\u043e \u043f\u0435\u0440\u0435\u043a\u043b\u044e\u0447\u0438\u0442\u0441\u044f \u043d\u0430 XInput." :
+                    L"If your gamepad stops responding, try restoring input. With one available XInput gamepad, the game temporarily switches to XInput.";
+                if (!padTest.available) return ru ?
+                    L"\u041f\u043e\u0434\u043a\u043b\u044e\u0447\u0438\u0442\u0435 \u0433\u0435\u0439\u043c\u043f\u0430\u0434 \u0438 \u043e\u0442\u043f\u0443\u0441\u0442\u0438\u0442\u0435 \u043a\u043d\u043e\u043f\u043a\u0438 \u0438 \u0441\u0442\u0438\u043a\u0438. \u0415\u0441\u043b\u0438 \u043f\u043e-\u043f\u0440\u0435\u0436\u043d\u0435\u043c\u0443 \u043d\u0435\u0442 \u043e\u0442\u043a\u043b\u0438\u043a\u0430, \u043d\u0430\u0436\u043c\u0438\u0442\u0435 Enter." :
+                    L"Connect your gamepad and release all buttons and sticks. If it still does not respond, press Enter.";
+                return ru ? L"\u041d\u0430\u0436\u043c\u0438\u0442\u0435 \u043d\u0430 \u043a\u0440\u0435\u0441\u0442\u043e\u0432\u0438\u043d\u0443 \u043f\u043e \u0434\u0438\u0430\u0433\u043e\u043d\u0430\u043b\u0438 \u0438 \u0443\u0434\u0435\u0440\u0436\u0438\u0432\u0430\u0439\u0442\u0435 \u043a\u043d\u043e\u043f\u043a\u0443 \u0431\u0435\u0433\u0430. \u041f\u0440\u043e\u0432\u0435\u0440\u044c\u0442\u0435, \u0447\u0442\u043e \u0432\u0438\u0434\u043d\u044b \u0432\u0441\u0435 \u0442\u0440\u0438 \u0434\u0435\u0439\u0441\u0442\u0432\u0438\u044f." :
+                            L"Press a diagonal on the D-pad and hold the run button. Check that all three actions appear.";
             case LinkOptions: return T(S_DescOptions, ru);
             case LinkNative: return T(S_DescNative, ru);
             case LinkResetAll: return T(S_DescResetAll, ru);
@@ -799,6 +906,18 @@ private:
         if (o.kind == OptBool) return T(v ? S_On : S_Off, ru);
         if (o.kind == OptChoice) return host->OptChoiceText(id, v, ru);   // voice packs 2026-11-11: table or host choices
         if (o.zeroOff && v == 0) return T(S_Off, ru);   // fix 2026-11-11
+        if (id == O_WoundLimit || id == O_CaseLimit || id == O_TurnRate) return std::to_wstring(v);
+        if (id == O_LockAngle) {
+            if (v == 180) return ru ? L"\u0414\u043e \u043e\u0442\u043f\u0443\u0441\u043a\u0430\u043d\u0438\u044f" : L"Until release";
+            return std::to_wstring(v) + L"\u00b0";
+        }
+        if (id == O_Deadzone) {
+            std::wstring s = std::to_wstring(v / 10);
+            if (v % 10) { s += ru ? L"," : L"."; s += std::to_wstring(v % 10); }
+            return s + L" %";
+        }
+        if (id == O_ReleaseGrace)
+            return std::to_wstring(v) + L" (" + std::to_wstring((v * 1000 + 15) / 30) + (ru ? L" \u043c\u0441)" : L" ms)");
         return std::to_wstring(v) + L" %";
     }
     std::wstring CellText(const Row& r, int c) {
@@ -830,13 +949,19 @@ private:
             add(RowLink, LinkExitDesktop, T(S_ExitDesktop, ru), ExitBlocked(LinkExitDesktop) != S_Count);
         } else if (page == PControls) {
             add(RowHeader, 0, T(S_GroupMove, ru));   // fix 2026-11-11 (user: "move the modern controls switch to the controls page")
-            add(RowOption, O_Scheme, ru ? kOptions[O_Scheme].label.ru : kOptions[O_Scheme].label.en, OptOff(O_Scheme));
+            for (int i = O_Scheme; i <= O_ReleaseGrace; ++i)
+                add(RowOption, i, ru ? kOptions[i].label.ru : kOptions[i].label.en, OptOff(i));
+            add(RowHeader, 0, ru ? L"\u0413\u0415\u0419\u041c\u041f\u0410\u0414" : L"GAMEPAD");
+            add(RowLink, LinkPadTest, TestPadText(ru));
+            add(RowButton, LinkPadRestore, RestorePadText(ru));
             add(RowHeader, 1, T(S_GroupGame, ru));
             for (int i = 0; i < kMenuActions; ++i) add(RowNative, kMenuOrder[i], ru ? kActionName[kMenuOrder[i]].ru : kActionName[kMenuOrder[i]].en);
             add(RowHeader, 2, T(S_GroupMod, ru));
             for (int m = 0; m < kModActions; ++m) add(RowMod, m, ru ? kModName[m].ru : kModName[m].en);
             add(RowButton, LinkResetControls, T(S_ResetControls, ru));
             add(RowButton, LinkBack, T(S_Back, ru));
+        } else if (CheckingPad()) {
+            add(RowButton, LinkPadRestore, RestorePadText(ru));
         } else {
             Str group = S_Count;
             for (int i = 0; i < O_PageCount; ++i) {
@@ -898,8 +1023,10 @@ private:
             { const Str blocked = host->OptBlocked(r.id); if (blocked != S_Count) { SetStatus(T(blocked, ru), now, true); return; } }   // fix 2026-11-11
             if (host->OptState(r.id) == OptUnavailable) { SetStatus(T(host->OptReason(r.id), ru), now, true); return; }
             int v = host->OptGet(r.id);
-            const int hi = o.kind == OptChoice && !o.choice ? (std::max)(o.lo, o.lo + host->OptChoiceCount(r.id) - 1) : o.hi;   // voice packs 2026-11-11
-            if (n == NavOk) { v += o.step; if (v > hi) v = o.lo; }
+            const int hi = o.kind == OptChoice ? (std::max)(o.lo, o.lo + host->OptChoiceCount(r.id) - 1) : o.hi;   // voice packs and installed outfits
+            if (r.id == O_LockAngle) v = StepPreset({45, 90, 180}, v, n == NavLeft, n == NavOk);
+            else if (r.id == O_CaseLimit) v = StepPreset({0, 8, 16, 32, 64}, v, n == NavLeft, n == NavOk);
+            else if (n == NavOk) { v += o.step; if (v > hi) v = o.lo; }
             else { v += n == NavLeft ? -o.step : o.step; v = (std::max)(o.lo, (std::min)(hi, v)); }
             if (v != host->OptGet(r.id)) {
                 host->OptSet(r.id, v);
@@ -910,6 +1037,8 @@ private:
         if (n != NavOk) return;
         switch (r.id) {
         case LinkControls: page = PControls; status.clear(); return;
+        case LinkPadTest: page = PPadTest; confirmReset = -1; status.clear(); padTest = PadTest{}; return;
+        case LinkPadRestore: padRecovery = true; return;
         case LinkOptions: page = POptions; status.clear(); return;
         case LinkNative: if (!r.disabled) host->OpenNativeWindow(); return;
         case LinkClose: host->Close(); return;
@@ -935,7 +1064,8 @@ private:
     void ResetControls() {
         Bindings& b = host->Native(); DefaultKeyboard(b); DefaultPad(b); host->CommitNative(true, true);
         for (int m = 0; m < kModActions; ++m) { host->Mod(m).vk = kMod[m].vk; host->Mod(m).pad = kMod[m].pad; host->CommitMod(m); }
-        if (host->OptState(O_Scheme) != OptUnavailable && host->OptGet(O_Scheme) != kOptions[O_Scheme].def) host->OptSet(O_Scheme, kOptions[O_Scheme].def);   // fix 2026-11-11: the scheme row lives here
+        for (int i = O_Scheme; i <= O_ReleaseGrace; ++i)
+            if (host->OptState(i) != OptUnavailable && host->OptGet(i) != kOptions[i].def) host->OptSet(i, kOptions[i].def);
         host->Note("MENU_RESET controls (bio3.ini [Keyboard]/[Gamepad] defaults, mod keys F5/F8/F7/R, pad Start/-/-/Y)");
     }
     void ResetOptions() {
@@ -1073,13 +1203,6 @@ private:
 //    has been at rest for 80 ms;
 //  - of the two axes of one stick only the one deflected more is taken (a slanted push gave whichever the scan met first).
 // Pure logic: the game's DirectInput wrapper (mod_menu.h) or a scripted pad (qa/.../menu/tools/menu_tests.cpp) is the source.
-struct PadSource {
-    virtual ~PadSource() {}
-    virtual int Count() = 0;          // joysticks
-    virtual int Type(int ofs) = 0;    // DIDFT type of a DIJOYSTATE offset (1|2 axis, 4|8 button, 0x10 POV), 0 = not there
-    virtual int Value(int ofs) = 0;   // axis -1000..1000, button != 0, POV 0..35999 (-1 / low word FFFF at rest)
-    virtual void Refresh() = 0;       // poll the device
-};
 class PadReader {
 public:
     struct Input { int ofs; int type; int state; };   // state: 0 rest, else the bound value (POV: angle + 1)
@@ -1089,6 +1212,7 @@ public:
     void Init(PadSource& src, bool dpadIsStick) {
         count = 0; quiet = false; quietSince = 0; hatSkipped = dpadIsStick; seen.clear();
         for (auto& d : dirs) d = Dir{};
+        if (src.Count() <= 0) return;
         for (int ofs = 0; ofs < 80 && count < kMax; ofs += ofs < 48 ? 4 : 1) {
             const PadKind kind = KindOf(ofs);
             if (kind == PadKind::None) continue;
@@ -1120,8 +1244,21 @@ public:
     // one poll of the open menu. baseline: take the states as they are (menu just opened / closing). stop: the menu was
     // asked to close. The first 240 button / capture events and the first 60 direction steps of a run go to host->Note.
     void Poll(PadSource& src, Menu& menu, Host& host, DWORD now, bool baseline, const bool& stop) {
-        if (src.Count() <= 0) return;
+        if (src.Count() <= 0) {
+            if (menu.CheckingPad() && !stop) menu.ReadPadTest(src, hatSkipped, now);
+            return;
+        }
         src.Refresh();
+        if (src.Count() <= 0) {
+            if (menu.CheckingPad() && !stop) menu.ReadPadTest(src, hatSkipped, now);
+            return;
+        }
+        // Show the raw state before stick de-duplication or direction filtering.
+        // Do not feed diagnostic chords into normal menu navigation.
+        if (menu.CheckingPad() && !stop) {
+            menu.ReadPadTest(src, hatSkipped, now);
+            quiet = true; quietSince = 0; baseline = true;
+        }
         const PadBind menuPad = host.Mod(ModMenu).pad;
         int fresh[kMax]; bool any = false;
         for (int i = 0; i < count; ++i) fresh[i] = State(src, inputs[i]);
@@ -1167,6 +1304,7 @@ public:
             if (DirIndex(n) >= 0) continue;   // directions: below, one logical input each
             Note(host, menu, "button", b, src.Value(b.ofs), n, eventLines, 240);
             menu.OnPad(b, n, now);
+            if (menu.CheckingPad()) { settle(); return; }
         }
         if (capturing || menu.Capturing() || stop) { settle(); return; }   // a capture began / the menu closes: no steps in this poll
         for (int k = 0; k < 4; ++k) {

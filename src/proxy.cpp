@@ -2,6 +2,8 @@
 // Version-guarded native renderer hooks plus the GOG D3D9 device.
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
+#include <commctrl.h>
+#pragma comment(lib,"comctl32.lib")
 #include <d3d9.h>
 #include <wincodec.h>
 #include <cstdio>
@@ -88,8 +90,10 @@ static void logWindowEvent(HWND,UINT,WPARAM,LPARAM);
 #include "widescreen.h" // controls round 2026-11-09 widescreen
 namespace re3menu{bool OnWindowMessage(HWND,UINT,WPARAM,LPARAM,LRESULT&);void ReleaseDevice();void RequestOpen(const char*);} // controls round 2026-11-09 menu (mod_menu.h)
 namespace re3focus{bool OnWindowMessage(HWND,UINT,WPARAM,LPARAM,LRESULT&);} // r6 focus (focus_guard.h)
+namespace re3pad { inline void Window(UINT,WPARAM); inline void BeforePoll(); }
 namespace re3menu{inline uintptr_t pollReturn=0;} // r7 exit: return address of the input poll call that runs the hook (4238CB = the game loop; mod_menu.h ExitTick)
 static LRESULT CALLBACK pilotWndProc(HWND w,UINT msg,WPARAM wp,LPARAM lp){logWindowEvent(w,msg,wp,lp);
+  re3pad::Window(msg,wp);
   {LRESULT handled=0;if(re3focus::OnWindowMessage(w,msg,wp,lp,handled))return handled;} // r6 focus: device change, activation, guard timer
   {LRESULT handled=0;if(re3menu::OnWindowMessage(w,msg,wp,lp,handled))return handled;} // controls round 2026-11-09 menu: F5/F8/F7/reload keys (pilot.ini, rebindable), menu input
   if(msg==WM_KEYDOWN&&re3options::OnKeyDown(w,wp,lp))return 0; // fx 2026-11-08 options (legacy PSX menu key only)
@@ -202,12 +206,7 @@ static void logWindowEvent(HWND w,UINT msg,WPARAM wp,LPARAM lp){
     case WM_QUERYENDSESSION:name="WM_QUERYENDSESSION";break;
   }
   if(!name)return;
-  if(msg==WM_ACTIVATEAPP&&!wp){
-    HWND fg=GetForegroundWindow();DWORD pid=0;char title[80]="",exe[MAX_PATH]="?";
-    if(fg){GetWindowThreadProcessId(fg,&pid);GetWindowTextA(fg,title,sizeof(title));}
-    if(HANDLE p=pid?OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION,FALSE,pid):nullptr){DWORD n=MAX_PATH;QueryFullProcessImageNameA(p,0,exe,&n);CloseHandle(p);}
-    log("WINDOW %s %s foreground_pid=%lu exe=%s title=\"%s\"",name,detail,pid,exe,title);
-  }else log("WINDOW %s %s hwnd=%p",name,detail,w);
+  log("WINDOW %s %s hwnd=%p",name,detail,w);
 }
 static uint64_t hashPixels(const uint8_t* p,int pitch,UINT w,UINT h,UINT bpp,D3DFORMAT fmt) {
   uint64_t x=14695981039346656037ull;
@@ -260,7 +259,14 @@ static void loadMap() {
 }
 static void init() {
   char p[MAX_PATH];GetModuleFileNameA(selfModule,p,MAX_PATH);root=p;root.resize(root.find_last_of("\\/"));
-  CreateDirectoryA((root+"\\captures").c_str(),nullptr);logFile=_fsopen((root+"\\runtime.log").c_str(),"w",_SH_DENYNO);
+  CreateDirectoryA((root+"\\captures").c_str(),nullptr);
+  const auto logPath=root+"\\runtime.log";
+  const DWORD attributes=GetFileAttributesA(logPath.c_str());
+  if(attributes!=INVALID_FILE_ATTRIBUTES && !(attributes&(FILE_ATTRIBUTE_DIRECTORY|FILE_ATTRIBUTE_REPARSE_POINT)))
+    MoveFileExA(logPath.c_str(),(root+"\\runtime.previous.log").c_str(),MOVEFILE_REPLACE_EXISTING);
+  if(attributes==INVALID_FILE_ATTRIBUTES || !(attributes&FILE_ATTRIBUTE_REPARSE_POINT))
+    logFile=_fsopen(logPath.c_str(),"w",_SH_DENYNO);
+  log("Resident Evil 3DD Mod 1.60 startup");
   AddVectoredExceptionHandler(1,exceptionLog);
   if(HMODULE help=LoadLibraryA("dbghelp.dll"))miniDumpWriteDump=(MiniDumpWriteDumpFn)GetProcAddress(help,"MiniDumpWriteDump");
   previousCrashFilter=SetUnhandledExceptionFilter(crashFilter);
@@ -374,7 +380,7 @@ static void squeezeAddressSpace(UINT mb){
 }
 // mipLevels > 1 (HD model textures): box-filtered chain down to mipLevels levels. Without it a 1024/2048
 // texture minified 20-30x on an actor at play distance aliases (sparkling eyes, shimmering hair).
-static IDirect3DTexture9* loadReplacement(IDirect3DDevice9* d,uint64_t hash,const std::string& relative,UINT mipLevels=1){
+static IDirect3DTexture9* loadReplacement(IDirect3DDevice9* d,uint64_t hash,const std::string& relative,UINT mipLevels=1,re3strips::ColourPass colourPass=nullptr){
   if(!d)return nullptr;
   static bool squeezed=false;if(debugVaSqueezeMb&&mipLevels>1&&!squeezed){squeezed=true;squeezeAddressSpace(debugVaSqueezeMb);}
   std::string path=root+"\\"+relative;std::wstring wide(path.begin(),path.end());
@@ -397,7 +403,7 @@ static IDirect3DTexture9* loadReplacement(IDirect3DDevice9* d,uint64_t hash,cons
   auto originalTable=[](void* object){auto vt=*(void***)object;auto it=originalTables.find(vt);return it!=originalTables.end()?it->second:vt;};
   if(SUCCEEDED(hr)&&textureStrips&&re3strips::Eligible(w,h,levels)){
     HRESULT sh=method<CreateTextureFn>(devices.at(d),23)(d,w,h,levels,0,D3DFMT_A8R8G8B8,D3DPOOL_DEFAULT,&out,nullptr);
-    if(SUCCEEDED(sh))sh=re3strips::Upload(d,devices.at(d).original,originalTable,conv,w,h,levels,out);
+    if(SUCCEEDED(sh))sh=re3strips::Upload(d,devices.at(d).original,originalTable,conv,w,h,levels,out,colourPass);
     if(SUCCEEDED(sh)){const UINT rows=re3strips::StripRows(w,h,levels);strips=(h+rows-1)/rows;}
     else{if(out){out->Release();out=nullptr;}log("REPLACEMENT_STRIPS_FAILED hr=%08lx %s; whole-image staging",sh,path.c_str());}
   }
@@ -406,7 +412,9 @@ static IDirect3DTexture9* loadReplacement(IDirect3DDevice9* d,uint64_t hash,cons
   if(SUCCEEDED(hr)&&!strips)hr=method<CreateTextureFn>(devices.at(d),23)(d,w,h,levels,0,D3DFMT_A8R8G8B8,D3DPOOL_SYSTEMMEM,&staging,nullptr);
   if(SUCCEEDED(hr)&&!strips){auto vt=textureVtable(staging);auto lock=(LockFn)vt[19];auto unlock=(UnlockFn)vt[20];D3DLOCKED_RECT lr;
     hr=lock(staging,0,&lr,nullptr,0);
-    if(SUCCEEDED(hr)){hr=conv->CopyPixels(nullptr,lr.Pitch,lr.Pitch*h,(BYTE*)lr.pBits);unlock(staging,0);}
+    if(SUCCEEDED(hr)){hr=conv->CopyPixels(nullptr,lr.Pitch,lr.Pitch*h,(BYTE*)lr.pBits);
+      if(SUCCEEDED(hr)&&colourPass)colourPass(lr.pBits,w,h,lr.Pitch);
+      unlock(staging,0);}
     // box-filtered mip chain, each level from the one above it
     for(UINT level=1,lw=w,lh=h;SUCCEEDED(hr)&&level<levels;++level){
       D3DLOCKED_RECT above,here;hr=lock(staging,level-1,&above,nullptr,D3DLOCK_READONLY);if(FAILED(hr))break;
@@ -557,6 +565,29 @@ static void keepDeviceHooks(){
   if(open){DWORD unused;VirtualProtect(table,119*sizeof(void*),protection,&unused);}
   if(restored&&++deviceHookRestores<=6)log("DEVICE_HOOKS_RESTORED entries=%u time=%u frame=%u",restored,deviceHookRestores,frame);
 }
+inline void re3focus::ArmAfterStartup(){
+  if(!steamStarting || !window || !gameDevice || ++completedFrames<8 || GetTickCount()-bootstrapStart<1500)return;
+  // Called after a completed renderer flip on the game thread; the main thread
+  // is parked. Install no new window procedure, and leave a foreign swap chain alone.
+  std::lock_guard<std::recursive_mutex> hold(mutex);
+  const auto device=devices.find(gameDevice);
+  if(device==devices.end() || !IsWindow(window) || IsIconic(window))return;
+  DWORD owner=0;GetWindowThreadProcessId(GetForegroundWindow(),&owner);
+  if(owner!=GetCurrentProcessId())return;
+  steamStarting=false;
+  frameFlagKnown=FindFrameFlag();
+  if(parts&1)wrapperPatched=PatchWrapperDeviceChange();
+  InterlockedExchange(&appActive,1);
+  guard=1;
+  SetTimer(window,kTimer,250,nullptr);
+  if(parts&2){
+    deviceHooks.push_back({3,reinterpret_cast<void*>(TestLevelHook)});
+    keepDeviceHooks();
+    HookSwapChain(gameDevice);
+  }
+  log("FOCUS_GUARD Steam active after %lu ms flips=%u devicechange=%u frame_guard=%u",
+       GetTickCount()-bootstrapStart,completedFrames,unsigned(wrapperPatched),unsigned(frameFlagKnown));
+}
 static void hookDevice(IDirect3DDevice9* d){
   gameDevice=d;
   auto o=cloneTable(d,119);o.hooked[16]=(void*)resetDeviceHook;if(fpsprobe::on)o.hooked[17]=(void*)present;if(trace){o.hooked[17]=(void*)present;o.hooked[23]=(void*)createTexture;o.hooked[30]=(void*)updateSurface;o.hooked[31]=(void*)updateTexture;o.hooked[36]=(void*)createOffscreen;o.hooked[65]=(void*)setTexture;
@@ -601,6 +632,7 @@ static void(__thiscall* originalFrame)(void*)=nullptr;
 static re3exe::Base gameBase; // gameBase+<ResidentEvil3.exe RVA> = address in the running exe (exe_map.h)
 #include "mod_hooks.h" // controls round 2026-11-09
 static void __cdecl inputPollHook(){
+  re3pad::BeforePoll();
   ((void(__cdecl*)())(gameBase+0x2cad0))();
   re3menu::pollReturn=reinterpret_cast<uintptr_t>(_ReturnAddress()); // r7 exit: which call site polled (game loop 4238C6 or movie player 42FB60)
   re3modhooks::AfterInputPoll(gameBase); // controls round 2026-11-09: production hook (mod_hooks.h)
@@ -615,13 +647,13 @@ static void __cdecl inputPollHook(){
   bool normalMenu=*(uint8_t*)(gameBase+0x63f680)==3&&*(uint8_t*)(gameBase+0x63f681)==0&&!(*(uint32_t*)(gameBase+0x65c880)&0x80);
   if(normalMenu)*(uint16_t*)(gameBase+0x63f696)=900;
   std::ifstream in(root+"\\pilot.input");if(in){std::string action;unsigned duration=3;in>>action>>duration;in.close();DeleteFileA((root+"\\pilot.input").c_str());
-    if(action=="demoexit"||action=="newgame"||action=="loadgame"){if(*(uint8_t*)(gameBase+0x6587ee)==1)*(uint8_t*)(gameBase+0x6587ee)=2;if(action!="demoexit"){requestedMenu=action=="newgame"?0:2;requestedNormalCostume=action=="newgame";}log("INPUT %s",action.c_str());}
+    if(action=="demoexit"||action=="newgame"||action=="loadgame"){if(*(uint8_t*)(gameBase+0x6587ee)==1)*(uint8_t*)(gameBase+0x6587ee)=2;if(action!="demoexit"){requestedMenu=action=="newgame"?0:2;requestedNormalCostume=action=="newgame"&&duration!=0;}log("INPUT %s",action.c_str());}
     else if(action=="staffroll"){chainProgram=11;log("INPUT %s",action.c_str());}
     // tapfire / tapfire-slow: aim held, fire pressed 1 frame of 2 / 2 frames of 6 (Glock MANUAL rate QA)
     else {tapOn=action=="tapfire"?1:action=="tapfire-slow"?2:0;tapOff=action=="tapfire"?1:4;tapTick=0;
       // aimdown / firedown (round models-2026-11-02): aim and fire with down held, at a zombie lying on the floor
       // aimup / fireup (03.11b wounds QA): aim and fire with up held, the barrel raised to head height
-      directMapped=action=="aim"||tapOn?0x100:action=="fire"?0x140:action=="aimdown"?0x104:action=="firedown"?0x144:action=="aimup"?0x101:action=="fireup"?0x141:action=="action"?0x80:action=="forward"?1:action=="backward"?4:action=="turn_left"?8:action=="turn_right"?2:0;
+      directMapped=action=="aim"||tapOn?0x100:action=="fire"?0x140:action=="aimdown"?0x104:action=="firedown"?0x144:action=="aimup"?0x101:action=="fireup"?0x141:action=="action"?0x80:action=="sprint"?0x211:action=="forward"?1:action=="backward"?4:action=="turn_left"?8:action=="turn_right"?2:0;
       held=action=="confirm"?0x800:action=="left"?0x1000:action=="right"?0x4000:action=="up"?0x8000:action=="down"?0x2000:action=="cancel"?0x40:action=="skip"?0x10:0;remaining=duration>600?600:duration;first=true;log("INPUT %s raw=%x mapped=%x frames=%u",action.c_str(),held,directMapped,remaining);}}
   if(requestedMenu>=0&&normalMenu){*(uint8_t*)(gameBase+0x63f684)=(uint8_t)requestedMenu;*(uint8_t*)(gameBase+0x63f685)=(uint8_t)requestedMenu;held=0x800;remaining=3;first=true;log("INPUT menu choice=%d at verified title phase",requestedMenu);requestedMenu=-1;}
     // Diagnostic new-game route only: the unlocked costume menu maps cursor 7
@@ -751,6 +783,7 @@ static void __fastcall frameHook(void* renderer,void*){
     // arm the timeline once gameplay runs at its 30 Hz with HD actors (modelPreparedActors) for 3 s
     static unsigned steady=0;steady=(probeFrame.last&&probeStart-probeFrame.last>25&&probeStart-probeFrame.last<45&&re3bridge::GetStats().actorsPrepared>8)?steady+1:0;if(steady==90)fpsprobe::Arm();}
   originalFrame(renderer);
+  if(re3focus::steamStarting)re3focus::ArmAfterStartup();
   if(fpsprobe::on){fpsprobe::Mark('f',re3bridge::RenderSerial(),re3bridge::BuildSerial());probeFrame.Tick(probeStart,fpsprobe::Now()-probeStart);if(fpsprobe::Full())fpsprobe::DumpTimeline();if(uiFrameSerial%300==0){probeFrame.Report();probePresent.Report();fpsprobe::Flush("window300");}}
   if(nativeFrameRemastered&&frame%120==0)log("FRAME_MASKS %s replaced=%u",currentScene.c_str(),maskDraws);
   if(uiDraws&&uiFrameSerial%120==0)log("UI_FRAME replaced=%u serial=%u",uiDraws,uiFrameSerial);
@@ -1077,6 +1110,24 @@ namespace re3extra{namespace muzzle{static bool flashBinding(const uint8_t*,unsi
 namespace re3extra{namespace nemesis_cloud{static bool armBinding(const uint8_t*,unsigned,unsigned,float,float,float,float,re3ui::Binding&);}} // fx5 2026-11-08 nemesis-cloud (fx_nemesis_cloud.h)
 namespace re3extra{namespace fire{static bool pageBinding(const uint8_t*,unsigned,unsigned,float,float,float,float,re3ui::Binding&);}} // fx5 2026-11-08 fire (fx_fire.h)
 namespace re3extra{namespace fxpages{static bool pageBinding(const uint8_t*,unsigned,unsigned,float,float,float,float,re3ui::Binding&);static bool chiBinding(const uint8_t*,unsigned,unsigned,float,float,float,float,re3ui::Binding&);}} // r7 fx pages (fx_pages.h)
+static bool jillNewPortrait(); // model_jill_wardrobe.h
+// Jill's status sprite occupies [0,40) x [192,248) in STMAIN0U. The small
+// edition-specific tile also preserves her name and two native texels of
+// filtering margin. Leave Carlos, the radar and every other atlas draw alone.
+static bool jillStatusSprite(const re3ui::Binding& b,float u0,float v0,float u1,float v1){
+  return b.paletteIndex==2 && b.offsetU+u0==0 && b.offsetU+u1==40 &&
+         b.offsetV+v0==192 && b.offsetV+v1==248 && b.assetId=="STMAIN0U";
+}
+static IDirect3DTexture9* jillStatusTexture(re3ui::Binding& b){
+  static const re3ui::Binding tile=[]{
+    re3ui::Binding t;t.pngPath="ui-pack/STMAIN0U/jill-alt.png";return t;
+  }();
+  auto texture=uiTexture(tile);
+  if(!texture)return nullptr; // older UI pack: retain the original binding
+  b.offsetV-=190;b.originalW=42;b.originalH=60;
+  b.assetId="STMAIN0U-JILL";
+  return texture;
+}
 static bool drawUiPacket(void* renderer,const uint8_t* p,unsigned tpage,UiPrimitive kind){
   if(!enabled||!uiReady||!gameDevice||!gogWrapper)return false;
   const uint8_t command=p[7];const unsigned count=kind==UiFlatTriangle?3:4;
@@ -1108,7 +1159,11 @@ static bool drawUiPacket(void* renderer,const uint8_t* p,unsigned tpage,UiPrimit
   if(!resolved&&kind==UiSprite&&(resolved=uiRegistry.resolve(tpage,clut,binding,minU,minV,maxU-.5f,maxV-.5f))&&uiSeen.size()<1024&&uiSeen.insert("edge:"+binding.assetId).second)
     log("UI_SPRITE_EDGE_RETRY %s palette=%u tpage=%x clut=%x u=%g..%g v=%g..%g",binding.assetId.c_str(),binding.paletteIndex,tpage,clut,minU,maxU,minV,maxV);
   if(!resolved){uiDiagnoseMiss(tpage,clut,minU,minV,maxU,maxV,kind,command);return false;}
-  auto texture=uiTexture(binding);if(!texture){if(uiSeen.insert("missing:"+binding.pngPath).second)log("UI_TEXTURE_MISSING %s %s",binding.assetId.c_str(),binding.pngPath.c_str());return false;}
+  IDirect3DTexture9* texture=nullptr;
+  if(kind==UiSprite&&jillStatusSprite(binding,minU,minV,maxU,maxV)&&jillNewPortrait())
+    texture=jillStatusTexture(binding);
+  if(!texture)texture=uiTexture(binding);
+  if(!texture){if(uiSeen.insert("missing:"+binding.pngPath).second)log("UI_TEXTURE_MISSING %s %s",binding.assetId.c_str(),binding.pngPath.c_str());return false;}
   DWORD alpha=0xff000000;UiBlend blend=UiBlendAlpha;
   if(command&2)switch((tpage>>5)&3){case 0:alpha=0x80000000;break;case 1:blend=UiBlendAdd;break;case 2:blend=UiBlendSubtract;break;default:blend=UiBlendAdd;alpha=0x40000000;break;}
   float adjust=*(float*)((uint8_t*)renderer+0xcb00),meanU=0,meanV=0;for(unsigned i=0;i<count;i++){meanU+=us[i]/count;meanV+=vs[i]/count;}
@@ -1199,9 +1254,12 @@ static void __fastcall spriteHook(void* renderer,void*,void* packet,unsigned tpa
 #include "movie_sync.h"
 #include "player_movies.h"   // controls round 2026-11-09: player movie folder + picture geometry
 #include "title_costume.h"
+namespace re3shot { void Request(); void Flip(); void ReleaseDevice(); }
 #include "fps60_integration.h"
 #include "glock18c.h"
 #include "mod_menu.h" // controls round 2026-11-09 menu (F5 / Start)
+#include "player_screenshot.h"
+#include "pad_recovery.h"
 static const bool re3menuWired=[]{ // controls round 2026-11-09 merge: menu -> the other modules of the round
   re3menu::onReload=[]{re3reload::Request();};
   re3menu::onReloadKeyChanged=[](int vk){re3reload::reloadKey=vk;};
@@ -1358,7 +1416,6 @@ static void installCountdownHook(){
   log("WIDESCREEN_COUNTDOWN_HOOK_OK %u calls 42B47A..42B64E wrapped (the countdown row follows the widescreen crop)",unsigned(count));
 }
 static void installGameHooks(){
-  re3focus::Install(); // r6 focus
   gameBase=(uintptr_t)GetModuleHandleA(nullptr);auto* nt=(IMAGE_NT_HEADERS*)(gameBase+((IMAGE_DOS_HEADER*)gameBase.value)->e_lfanew);
   {uint64_t fileHash=0;const auto exe=re3exe::Detect(gameBase.value,&fileHash);   // GOG, or the Steam build in memory (exe_map.h)
     re3exe::gMissLog=[](uint32_t rva){log("EXE_MAP_MISS rva=%x not in the verified RE3_MERCE.exe map: its guard fails, feature stays native",rva);};
@@ -1366,6 +1423,9 @@ static void installGameHooks(){
       re3exe::gSteam?" (Steam build: unpacked code = GOG)":"",(unsigned long long)fileHash);
     if(exe==re3exe::Exe::Unknown){log("Native hooks disabled: unknown game exe (image size %x)",nt->OptionalHeader.SizeOfImage);return;}
     re3exe::gRunning=exe;}
+  re3focus::Install();
+  re3pad::Wire();
+  log("3DD_160 verified host graphics=%ux%u edition=%s",renderWidth,renderHeight,renderWidth==1440?"Lite":"Full/custom");
   // v14 movies: X8R8G8B8 movie texture/surface instead of R5G6B5 (no 565 banding in the HD movies); before the opening
   // movie, independent of the remaster toggle. video-v14/runtime-proposal/MOVIES-RUNTIME.ru.txt 4.2.
   if(GetPrivateProfileIntA("pilot","movie_rgb32",1,(root+"\\pilot.ini").c_str()))
@@ -1438,6 +1498,7 @@ static void releasePilotDeviceResources(const char* reason){
   releaseBackgroundShaders();backgroundShaderDevice=nullptr;backgroundShaderAttempted=false;packCapsDevice=nullptr;
   size_t ui=0;for(auto& item:uiTextures)if(item.second.texture){item.second.texture->Release();++ui;}uiTextures.clear();
   size_t replaced=0;for(auto& entry:textures)if(entry.second.replacement){entry.second.replacement->Release();entry.second.replacement=nullptr;++replaced;}
+  re3shot::ReleaseDevice();
   fps60ReleaseDevice();
   re3menu::ReleaseDevice(); // controls round 2026-11-09 menu
   re3widescreen::OnDeviceRelease(); // controls round 2026-11-09 widescreen
@@ -1449,6 +1510,10 @@ static HRESULT STDMETHODCALLTYPE createDevice(IDirect3D9* d,UINT a,D3DDEVTYPE t,
   re3focus::BeforeCreate(gameDevice); // r6 focus
   if(gameDevice)releaseDeviceBoundResources();
   auto create=method<HRESULT(STDMETHODCALLTYPE*)(IDirect3D9*,UINT,D3DDEVTYPE,HWND,DWORD,D3DPRESENT_PARAMETERS*,IDirect3DDevice9**)>(d3ds.at(d),16);
+  // The first exclusive mode switch can synchronously activate the game
+  // window before its normal 3DD procedure exists. The game's activation
+  // handler would destroy the device currently being created.
+  re3focus::StartupScope initial(p->hDeviceWindow?p->hDeviceWindow:h,!p->Windowed);
   auto hr=create(d,a,t,h,flags,p,out);
   hr=re3focus::CreateFallback(hr,p,true,[&](D3DPRESENT_PARAMETERS* q){return create(d,a,t,h,flags,q,out);}); // r6 focus: no retry storm right after a stand-in
   // The released device may leave exclusive mode a moment later; retry briefly while the game window is in front.
@@ -1459,6 +1524,7 @@ static HRESULT STDMETHODCALLTYPE createDevice(IDirect3D9* d,UINT a,D3DDEVTYPE t,
     Sleep(50);hr=create(d,a,t,h,flags,p,out);
   }
   hr=re3focus::CreateFallback(hr,p,false,[&](D3DPRESENT_PARAMETERS* q){return create(d,a,t,h,flags,q,out);}); // r6 focus: windowed stand-in instead of a closed game
+  initial.end();
   re3focus::AfterCreate(SUCCEEDED(hr)?*out:nullptr,hr,p->hDeviceWindow?p->hDeviceWindow:h); // r6 focus
   if(SUCCEEDED(hr)){hookDevice(*out);HWND hwnd=p->hDeviceWindow?p->hDeviceWindow:h;if(!originalWndProc&&hwnd)originalWndProc=(WNDPROC)SetWindowLongPtrA(hwnd,GWLP_WNDPROC,(LONG_PTR)pilotWndProc);}log("CREATE_DEVICE result=%08lx",hr);return hr;
 }

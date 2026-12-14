@@ -1,16 +1,32 @@
 # Resident Evil 3DD Mod: source of d3d9.dll
 
 This repository holds the source code of `files\d3d9.dll`, the only compiled file in
-[Resident Evil 3DD Mod](https://www.nexusmods.com/residentevil3nemesis/mods/136) 1.50 and its Lite
-edition (the same file), a fan remaster of the GOG and Steam releases of Resident Evil 3 (1999).
+[Resident Evil 3DD Mod](https://www.nexusmods.com/residentevil3nemesis/mods/136) 1.60,
+a fan remaster of the GOG and Steam releases of Resident Evil 3 (1999). Full, Lite and
+the update from 1.50 all ship the same DLL.
 
 Everything else in the mod archive is data (PNG images, `.r3mesh` / `.r3face` model files,
-JSON and text tables, one `.vag` sound, WAV hit sounds) or plain-text scripts. The installer scripts and the
-DLL's config file are in `package/`, byte for byte as they are in the archive.
+JSON and text tables, one `.vag` sound, WAV hit sounds) or plain-text scripts. The `package/`
+directory contains exact copies of the install, update and uninstall scripts and the two
+default settings files. To install the mod, use the complete archive from Nexus Mods.
 
-| File in the 1.50 release | Size | SHA-256 |
+| File in the 1.60 release | Size | SHA-256 |
 |---|---|---|
-| `files\d3d9.dll` | 2,248,704 bytes | `5a7b9512d586b4234fa863050a81422c0e81f14acf19a74371c6393751c6d61c` |
+| `files\d3d9.dll` | 2,360,832 bytes | `89bf0289f89fdd17e1c99b0f376bf92e5e5a050e6ced2d811f7f4d8a5927db14` |
+
+## Changes in 1.60
+
+- Jill's seven bonus outfits are available in HD. The F5 menu lets players switch outfits
+  and select a head for the standard outfit. The inventory portrait follows that choice
+  (`src/model_jill_wardrobe.h`, `src/title_costume.h`).
+- The game requests access to the controller again when it regains focus. The F5 menu
+  adds a controller test and a recovery command with an optional XInput fallback
+  (`src/pad_recovery.h`, `src/mod_pad_diagnostics.h`). Modern controls now offer settings
+  for camera changes, stick dead zone, turn speed and direction hold time.
+- The Effects menu sets separate per-room limits for wound decals and spent casings.
+  The defaults are 12 decals and 64 casings.
+- F11 saves a PNG screenshot to `Screenshots\` in the game folder. If that folder is
+  unavailable, the DLL uses `%LOCALAPPDATA%\3DD-Screenshots\` (`src/player_screenshot.h`).
 
 ## What the DLL does
 
@@ -81,10 +97,10 @@ DLL's config file are in `package/`, byte for byte as they are in the archive.
   art into it (`BloodHue` in `src/model_shader.h` and `src/model_gpu.h`), and the creatures' green
   stains are HD pools instead of being hidden as shadows (`src/blood_fx.h`, `lightPlainShadow` in
   `src/model_integration.h`).
-- It does not use the network, start processes or touch the registry. It writes only inside the
-  game folder: `runtime.log`, `crash-dumps\*.dmp` after a crash, a `captures\` folder that
-  stays empty unless a QA capture is switched on in `pilot.ini`, and `pilot.ini` / `bio3.ini`
-  when settings are changed in its menu.
+- The DLL does not use the network, start processes or touch the registry. Alongside the
+  screenshot feature described above, it writes `runtime.log` in the game folder and keeps
+  the previous log as `runtime.previous.log`. Crash dumps go to `crash-dumps\` and diagnostic
+  captures to `captures\`. The menu saves settings in `pilot.ini` and `bio3.ini`.
 
 ## Building
 
@@ -108,11 +124,10 @@ unit; it includes the other headers. `src\d3d9.def` exports `Direct3DCreate9`.
 
 ### Comparing with the released file
 
-These sources rebuilt with MSVC 19.51.36252 in the folder the release was built in give a
-file that differs from the released `d3d9.dll` only in the link timestamp (in the PE header
-and in the debug directory). Built from a different folder path, the size stays 2,248,704
-bytes, but the compiler lays the code out in a different order, so the bytes and the hash
-differ.
+Rebuilding 1.60 with MSVC 19.51.36252 in the original build directory reproduced every
+byte except the link timestamps in the PE header and debug directory. A clean build with
+`build.cmd` in a different directory also produced a 2,360,832-byte DLL. The build path
+can affect code layout, so the SHA-256 above identifies the file in the release archives.
 
 ## Layout
 
@@ -120,7 +135,8 @@ differ.
 build.cmd                    build script
 src/                         d3d9.dll source
 package/Install.cmd          installer entry point (as in the archive)
-package/tools/               Install-3DD.ps1, Uninstall-3DD.ps1, Uninstall.cmd
+package/Update.cmd           update entry point for 1.50 Full and Lite
+package/tools/               Install-3DD.ps1, Update-3DD.ps1, Uninstall-3DD.ps1, Uninstall.cmd
 package/files/pilot.ini      the DLL's settings
 package/lite/files/pilot.ini the DLL's settings in the Lite edition (render size 1440x1080)
 ```

@@ -73,6 +73,7 @@ struct Mesh {
     std::vector<std::uint32_t> dynamicOf;       // mesh vertex -> dynamic vertex or ~0
     std::vector<BoneBounds> bounds;
     std::vector<std::uint8_t> triangleBone;     // dominant bone of every source triangle
+    bool reginaLeather=false;
     std::vector<std::uint32_t> materialFlags;std::vector<float> materialColour;   // 4 per material, RGBA 0..1
     std::vector<float> materialGem;   // kGemParams per material (Gem materials, crystals round 2026-11-07)
     std::vector<float> materialMetal; // kMetalParams per material (Metal materials, door round 2026-11-11)
@@ -613,6 +614,7 @@ float4 wallSide:register(c13);
 float4 metalA:register(c14);   // diffuse, specular, shininess, reflect
 float4 metalB:register(c15);   // sky rgb, fresnel
 float4 metalC:register(c16);   // floor rgb, tint
+float4 steel:register(c18);    // x selects the masked black finish on mixed-material atlases
 float4 metalD:register(c17);   // gain, follow, horizon, softness
 float4 main(float4 tint:COLOR0,float2 uv:TEXCOORD0,float3 depthOcclusion:TEXCOORD1,float3 normal:TEXCOORD2,float3 toEye:TEXCOORD3):COLOR0{
     clip(depthOcclusion.x-range.x);clip(range.y-depthOcclusion.x);
@@ -638,7 +640,18 @@ float4 main(float4 tint:COLOR0,float2 uv:TEXCOORD0,float3 depthOcclusion:TEXCOOR
     float3 env=lerp(metalC.rgb,metalB.rgb,sky)*lerp(float3(1,1,1),level,metalD.y)*lerp(1,ao,0.8);
     float3 f0=lerp(float3(1,1,1),saturate(base*1.6),metalC.w);
     float3 fr=f0+(1-f0)*(metalB.w*pow(1-ndv,5));
-    float3 colour=base*Shade(n,ao)*metalA.x+(spec+env*metalA.w)*fr;
+    float3 diffuse=base*Shade(n,ao);
+    float3 colour=diffuse*metalA.x+(spec+env*metalA.w)*fr;
+    if(steel.x>.5){
+        // The cool side of the texture is steel. Leave all warm islands at
+        // their usual scene-lit diffuse response, including the grain.
+        float mask=1-smoothstep(.02,.15,(texel.r-texel.b)/max(.07,texel.r));
+        float grazing=pow(1-ndv,4);
+        float stripe=saturate(1-abs(dot(r,up)-.26)*6);
+        float3 glint=(stripe*stripe*.075+.11*grazing)*level*float3(.80,.90,1)*ao;
+        float relief=saturate((texel.g-.10)*4);
+        colour=lerp(diffuse,diffuse*metalA.x+glint+(spec+env*metalA.w)*fr*(.72+relief*.44),mask);
+    }
     return float4(colour,coverage*options.z);
 }
 #elif defined(SHADOW_FLOOR)
@@ -716,12 +729,19 @@ float4 main(float4 tint:COLOR0,float2 uv:TEXCOORD0,float3 info:TEXCOORD1):COLOR0
 float4 wallSide:register(c13);
 sampler2D leatherGrain:register(s2);   // rg = slope of the grain height (0.5 = flat), b = the height
 float4 leatherEye:register(c20);       // xyz the eye in the draw's space
+#ifdef FABRIC
+// Clothing follows the same native lights, shadows, folds and triplanar
+// grain as LEATHER. Material response is painted in UV space and sampled
+// linearly. This preserves dark matte patches next to polished leather.
+sampler2D fabricMap:register(s3);
+#else
 float4 leatherA:register(c21);         // diffuse, specular, gloss (exponent of the wide lobe), coat (share of the tight lobe)
 float4 leatherB:register(c22);         // coat gloss (exponent), fresnel f0, rim (environment reflection), follow
 float4 leatherC:register(c23);         // folds (height of the albedo's shading, world units), grain (height), 1 / grain tile, grain gloss
 float4 leatherD:register(c24);         // mask: chroma low, chroma high, luma low, luma high
 float4 leatherE:register(c25);         // sky rgb, buckle (specular of the metal bits, x)
 float4 leatherF:register(c26);         // floor rgb, fill (sheen of a surface facing the eye)
+#endif
 #ifdef FX_LIGHT
 sampler2D shadowMap:register(s1);
 float4 shadowTile:register(c14);float4 shadowBox:register(c15);float4 shadowOptions:register(c16);float4 shadowKey:register(c17);float4 flashData[2]:register(c18);
@@ -731,8 +751,20 @@ float ShadowLit(float3 coord,float facing){
     if(uv.x<shadowBox.x||uv.y<shadowBox.y||uv.x>shadowBox.z||uv.y>shadowBox.w||coord.z>=1)return 1;
     float depth=coord.z-shadowOptions.y-shadowOptions.z*(1-facing);
     float2 t=uv*shadowOptions.w-0.5,f=frac(t),base=(floor(t)+0.5)*shadowKey.w;
+#ifdef FABRIC
+    // Same 16 PCF taps and weights, compact enough for a 512-slot ps_3_0.
+    float sum=0;
+    [loop] for(int j=0;j<4;++j){
+        float wy=j==0?1-f.y:(j==3?f.y:1);
+        [loop] for(int i=0;i<4;++i){
+            float wx=i==0?1-f.x:(i==3?f.x:1);
+            sum+=wx*wy*ShadowTap(base+float2(i-1,j-1)*shadowKey.w,depth);
+        }
+    }
+#else
     float wx[4]={1-f.x,1,1,f.x},wy[4]={1-f.y,1,1,f.y};float sum=0;
     [unroll] for(int j=0;j<4;++j){[unroll] for(int i=0;i<4;++i)sum+=wx[i]*wy[j]*ShadowTap(base+float2(i-1,j-1)*shadowKey.w,depth);}
+#endif
     return sum/9;
 }
 #endif
@@ -748,17 +780,48 @@ float4 main(float4 tint:COLOR0,float2 uv:TEXCOORD0,float3 depthOcclusion:TEXCOOR
     float coverage=texel.a*tint.a;
     clip(coverage-options.x);
     float3 base=texel.rgb*tint.rgb;
-    // the mask from the albedo itself: colourless and dark = leather, colourless and bright = a buckle
     float luma=Luma(texel.rgb);
+#ifdef FABRIC
+    float3 fabric=tex2D(fabricMap,uv).rgb;
+    float rough=clamp(fabric.r,0.24,1.0),metal=fabric.g,mask=fabric.b;
+#ifdef REGINA
+    // PL06 has a dedicated coverage channel. Grey inserts and bare skin
+    // have zero response, including at grazing angles and under a flash.
+    float leather=saturate(mask*(255.0/158.0))*(1-metal);
+    mask=max(leather,metal);
+    float4 leatherA=float4(1-0.16*leather,1.0+1.9*leather,24,0.38);
+    float4 leatherB=float4(94,0.055+0.064*metal,0.68+0.65*leather,1);
+    float4 leatherC=float4(4.5,0.12*leather,1.0/75.0,0.12);
+    float4 leatherE=float4(0.76,0.81,0.89,0);
+    float4 leatherF=float4(0.08,0.068,0.063,0.04);
+#else
+    float smoothness=1-rough,sq=smoothness*smoothness;
+    // Two lobes: a broad textile sheen and a sharper coating. Keep the
+    // latter on polished surfaces and attenuate the grain on buckles.
+    float leather=smoothstep(0.69,0.94,mask)*(1-metal);
+    float4 leatherA=float4(1-0.08*leather-0.14*metal,0.69+0.8*sq,5+32*sq,0.05+0.60*sq);
+    float4 leatherB=float4(20+172*sq,0.042+0.077*metal,0.25+0.82*sq,1);
+    float4 leatherC=float4(4.5+4*leather,0.25*leather,1.0/89.0,0.15*leather);
+    float4 leatherE=float4(0.61,0.66,0.73,0);
+    float4 leatherF=float4(0.07,0.059,0.048,0.012+0.032*sq);
+#endif
+#else
+    // the mask from the albedo itself: colourless and dark = leather, colourless and bright = a buckle
     float chroma=max(texel.r,max(texel.g,texel.b))-min(texel.r,min(texel.g,texel.b));
     float grey=1-smoothstep(leatherD.x,leatherD.y,chroma);
     float leather=grey*(1-smoothstep(leatherD.z,leatherD.w,luma));
     float buckle=grey*smoothstep(leatherD.w,leatherD.w+0.2,luma);
     float mask=saturate(leather+buckle);
+#endif
     // the bump (Mikkelsen, surface gradient from screen derivatives; all the gradient work before any branch): the folds
     // painted into the albedo and the grain map laid on the three planes of the bind space
     float2 dux=ddx(uv),duy=ddy(uv);
     float hx=Luma(tex2D(albedo,uv+dux).rgb),hy=Luma(tex2D(albedo,uv+duy).rgb);
+#ifdef FABRIC
+    // A trim seam or abrupt change of paint is not a centimetre-deep fold.
+    hx=luma+clamp(hx-luma,-0.055,0.055);
+    hy=luma+clamp(hy-luma,-0.055,0.055);
+#endif
     float3 bn=abs(normalize(bindNormal));bn*=bn;bn*=bn;bn/=dot(bn,float3(1,1,1));
     float3 gp=bind*leatherC.z,gpx=ddx(gp),gpy=ddy(gp);
     float4 g0=tex2D(leatherGrain,gp.yz),g1=tex2D(leatherGrain,gp.zx),g2=tex2D(leatherGrain,gp.xy);
@@ -771,7 +834,12 @@ float4 main(float4 tint:COLOR0,float2 uv:TEXCOORD0,float3 depthOcclusion:TEXCOOR
     float3 r1=cross(dpy,n0),r2=cross(n0,dpx);float det=dot(dpx,r1);
     float3 bumped=abs(det)*n0-sign(det)*mask*(dBs*r1+dBt*r2);
     float3 nb=dot(bumped,bumped)>1e-20?normalize(bumped):n0;
+#ifdef FABRIC
+    float3 delta=nb-n0;
+    nb=normalize(n0+delta*min(1,0.22*rsqrt(max(dot(delta,delta),1e-10))));
+#else
     nb=normalize(lerp(n0,nb,saturate(dot(nb,n0)*4+1)));   // never turned away from the surface
+#endif
     float3 result=base;
     if(lightData[10].z>0){
         float ao=depthOcclusion.y;
@@ -790,7 +858,13 @@ float4 main(float4 tint:COLOR0,float2 uv:TEXCOORD0,float3 depthOcclusion:TEXCOOR
             flashGloss=flashData[1].rgb*(a*a*saturate(dot(nb,to)/max(d,1)*4)*((1-leatherA.w)*pow(nf,e1)*(e1+8)*0.125+leatherA.w*pow(nf,e2)*(e2+8)*0.125));
         }
 #endif
+#ifdef FABRIC
+        // nb already includes per-texel response. Avoid duplicating full
+        // lighting for uncovered skin and both environment directions.
+        float3 lit=ShadeLit(nb,ao,keep,extra),room=0;
+#else
         float3 plain=ShadeLit(n0,ao,keep,extra),lit=ShadeLit(nb,ao,keep,extra);
+#endif
         float ndv=saturate(dot(nb,v));
         float3 spec=0;
         [unroll] for(int i=0;i<3;++i){
@@ -798,17 +872,39 @@ float4 main(float4 tint:COLOR0,float2 uv:TEXCOORD0,float3 depthOcclusion:TEXCOOR
             if(strength>1e-4){float3 ld=l/strength,h=normalize(ld+v);float ndh=saturate(dot(nb,h));
                 float lobe=(1-leatherA.w)*pow(ndh,e1)*(e1+8)*0.125+leatherA.w*pow(ndh,e2)*(e2+8)*0.125;
                 float fh=leatherB.y+(1-leatherB.y)*pow(1-saturate(dot(v,h)),5);
+#ifdef FABRIC
+                room+=strength*keep[i]*float3(lightData[3][i],lightData[4][i],lightData[5][i]);
+#endif
                 spec+=lobe*fh*saturate(dot(nb,ld)*4)*saturate(dot(n0,ld)*4+0.5)*strength*keep[i]*float3(lightData[3][i],lightData[4][i],lightData[5][i]);}
         }
         spec=(spec*lightData[9].y+flashGloss*leatherB.y)*lightData[7].rgb*(0.3+0.7*ao);
+#ifdef FABRIC
+        float3 up=lightData[8].xyz,level=saturate((lightData[6].rgb*lightData[9].x+0.30*lightData[9].y*room)*lightData[7].rgb);
+#else
         float3 up=lightData[8].xyz,level=0.5*(Shade(up,1)+Shade(v,1));
+#endif
         float3 r=reflect(-v,nb);
         float sky=smoothstep(-0.25,0.55,dot(r,up));
         float3 env=lerp(leatherF.rgb,leatherE.rgb,sky)*lerp(float3(1,1,1),level,leatherB.w)*lerp(1,ao,0.8);
         float fr=leatherB.y+(1-leatherB.y)*pow(1-ndv,5);
         float3 sheen=level*(leatherF.w*pow(ndv,max(1,e1*0.35))*lerp(1,ao,0.8));
+#ifdef FABRIC
+        // Keep coloured hardware highlights and compress the brightest spots
+        // without turning a black suit into a mirror. The eye light is zero
+        // in an unlit room. At mask=0 this is exactly the plain body shader.
+        float3 gloss=(spec*leatherA.y+env*(leatherB.z*fr)+sheen)*lerp(float3(1,1,1),0.35+texel.rgb,metal);
+#ifdef REGINA
+        // A broad reflection of the room moves across the folds as Jill turns.
+        // Its luminance follows the local light. Darkness still stays dark.
+        float band=saturate(1-abs(dot(r,up)-0.37)*2.45);
+        gloss+=level*leather*(0.036+0.175*band*band)*(0.6+0.4*ao);
+#endif
+        gloss/=1+1.25*max(gloss.r,max(gloss.g,gloss.b));
+        result=base*lit*lerp(1,leatherA.x,mask)+gloss*tint.rgb*mask;
+#else
         float3 gloss=(spec*leatherA.y+env*(leatherB.z*fr)+sheen)*(leather+buckle*leatherE.w);
         result=base*lerp(plain,lit*lerp(1,leatherA.x,leather),mask)+gloss*tint.rgb;
+#endif
     }
     return float4(result,coverage*options.z);
 }
@@ -1064,9 +1160,35 @@ class Shaders {
     IDirect3DVertexShader9* gemVertex_=nullptr;IDirect3DPixelShader9* gemPixel_=nullptr;bool gemFailed_=false;   // crystals round 2026-11-07
     IDirect3DVertexShader9* metalVertex_=nullptr;IDirect3DPixelShader9* metalPixel_=nullptr;bool metalFailed_=false;   // door round 2026-11-11
     IDirect3DVertexShader9* leatherVertex_[2][2]{};IDirect3DPixelShader9* leatherPixel_[2]{};bool leatherFailed_=false;   // fx 2026-11-11e: [linear, linear + pose][pixel light, + shadow map / flash]
+    IDirect3DVertexShader9* fabricVertex_[2]{};IDirect3DPixelShader9* fabricPixel_[2]{};bool fabricFailed_[2]{};
+    IDirect3DPixelShader9* reginaPixel_[2]{};bool reginaFailed_[2]{};
     IDirect3DVertexDeclaration9* skin_=nullptr,*pose_=nullptr,*world_=nullptr;
     using Compile=HRESULT(WINAPI*)(LPCVOID,SIZE_T,LPCSTR,const D3D_SHADER_MACRO*,ID3DInclude*,LPCSTR,LPCSTR,UINT,UINT,ID3DBlob**,ID3DBlob**);
     HMODULE library_=nullptr;Compile compile_=nullptr;
+    // Rebuilding an exclusive display used to recompile every lighting and
+    // skinning variant synchronously while the window thread was waiting.
+    // Keep only compiler output in process memory. These blobs own no device
+    // references; GPU objects are always recreated on the current device.
+    std::map<std::string,ID3DBlob*> bytecode_;
+    HRESULT compileVariant(const char* source,const char* label,const D3D_SHADER_MACRO* defines,const char* profile,ID3DBlob** code,ID3DBlob** errors){
+        std::string key;
+        try {
+            key=profile;key+='\0';key+=source;key+='\0';
+            for(auto m=defines;m && m->Name;++m){
+                key+=m->Name;key+='\0';
+                if(m->Definition)key+=m->Definition;
+                key+='\0';
+            }
+            const auto found=bytecode_.find(key);
+            if(found!=bytecode_.end()){*code=found->second;(*code)->AddRef();return S_OK;}
+        } catch(const std::bad_alloc&) {key.clear();}
+        const HRESULT hr=compile_(source,std::strlen(source),label,defines,nullptr,"main",profile,D3DCOMPILE_OPTIMIZATION_LEVEL3,0,code,errors);
+        if(SUCCEEDED(hr)&&*code&&!key.empty()&&bytecode_.size()<64){
+            try {if(bytecode_.emplace(std::move(key),*code).second)(*code)->AddRef();}
+            catch(const std::bad_alloc&){} // still return the working uncached shader
+        }
+        return hr;
+    }
     std::string lastError_;
     bool load(){
         if(compile_)return true;
@@ -1077,16 +1199,17 @@ class Shaders {
     }
     HRESULT build(const std::vector<D3D_SHADER_MACRO>& macros,const char* profile,ID3DBlob** code){
         if(!load())return E_NOINTERFACE;ID3DBlob* errors=nullptr;const char* source=ShaderSource();
-        const HRESULT hr=compile_(source,std::strlen(source),"RE3 GPU model",macros.data(),nullptr,"main",profile,D3DCOMPILE_OPTIMIZATION_LEVEL3,0,code,&errors);
+        const HRESULT hr=compileVariant(source,"RE3 GPU model",macros.data(),profile,code,&errors);
         if(errors){lastError_.assign(static_cast<const char*>(errors->GetBufferPointer()),errors->GetBufferSize());errors->Release();}
         return hr;
     }
 public:
     const std::string& lastError()const{return lastError_;}
-    ~Shaders(){release();if(library_)FreeLibrary(library_);}
+    ~Shaders(){release();for(auto& entry:bytecode_)SafeRelease(entry.second);if(library_)FreeLibrary(library_);}
     void release(){for(auto& row:vertex_)for(auto& v:row)SafeRelease(v);for(auto& p:pixel_)SafeRelease(p);SafeRelease(skin_);SafeRelease(pose_);SafeRelease(world_);
         SafeRelease(gemVertex_);SafeRelease(gemPixel_);gemFailed_=false;SafeRelease(metalVertex_);SafeRelease(metalPixel_);metalFailed_=false;for(auto& f:failed_)f=false;
-        for(auto& row:leatherVertex_)for(auto& v:row)SafeRelease(v);for(auto& p:leatherPixel_)SafeRelease(p);leatherFailed_=false;}
+        for(auto& row:leatherVertex_)for(auto& v:row)SafeRelease(v);for(auto& p:leatherPixel_)SafeRelease(p);leatherFailed_=false;
+        for(unsigned i=0;i<2;++i){SafeRelease(fabricVertex_[i]);SafeRelease(fabricPixel_[i]);fabricFailed_[i]=false;SafeRelease(reginaPixel_[i]);reginaFailed_[i]=false;}}
     static void variantMacros(std::vector<D3D_SHADER_MACRO>& macros,unsigned variant){
         if(variant==1||variant==2)macros.push_back({"PIXEL_LIGHT","1"});
         if(variant==2)macros.push_back({"FX_LIGHT","1"});
@@ -1129,7 +1252,7 @@ public:
         if(slot||failed)return slot;
         if(!load()){failed=true;return nullptr;}
         ID3DBlob* code=nullptr,*errors=nullptr;
-        const HRESULT hr=compile_(source,std::strlen(source),"RE3 lighting quad",macros,nullptr,"main","ps_3_0",D3DCOMPILE_OPTIMIZATION_LEVEL3,0,&code,&errors);
+        const HRESULT hr=compileVariant(source,"RE3 lighting quad",macros,"ps_3_0",&code,&errors);
         if(errors){lastError_.assign(static_cast<const char*>(errors->GetBufferPointer()),errors->GetBufferSize());errors->Release();}
         if(SUCCEEDED(hr)&&code)d->CreatePixelShader(static_cast<const DWORD*>(code->GetBufferPointer()),&slot);
         if(code)code->Release();if(!slot)failed=true;return slot;
@@ -1188,17 +1311,22 @@ public:
     // fx 2026-11-11e: the LEATHER pair of a linear skin (with or without the second pose stream); fx = with the shadow map and
     // the flash light (variant 2), else the per-pixel light alone. False after a failed build: Leather materials then draw as
     // plain materials (the caller reports it once).
-    bool leather(IDirect3DDevice9* d,bool pose,bool fx,IDirect3DVertexShader9*& vertex,IDirect3DPixelShader9*& pixel){
-        if(leatherFailed_)return false;
-        auto& v=leatherVertex_[pose?1:0][fx?1:0];auto& p=leatherPixel_[fx?1:0];
-        if(!v){std::vector<D3D_SHADER_MACRO> macros{{"VERTEX_SHADER","1"},{"LIGHT_REGISTER","c5"},{"SKIN_LINEAR","1"},{"PIXEL_LIGHT","1"},{"LEATHER","1"}};
-            if(pose)macros.push_back({"SKIN_POSE","1"});if(fx)macros.push_back({"FX_LIGHT","1"});macros.push_back({nullptr,nullptr});ID3DBlob* code=nullptr;
+    // Fabric selects the affine-DQ pair with the per-texel material map. Its
+    // shader slots and errors stay independent from the linear leather pair.
+    bool leather(IDirect3DDevice9* d,bool pose,bool fx,IDirect3DVertexShader9*& vertex,IDirect3DPixelShader9*& pixel,bool fabric=false,bool regina=false){
+        auto& failed=regina?reginaFailed_[fx]:fabric?fabricFailed_[fx]:leatherFailed_;
+        if(failed)return false;
+        auto& v=fabric?fabricVertex_[fx]:leatherVertex_[pose][fx];
+        auto& p=regina?reginaPixel_[fx]:fabric?fabricPixel_[fx]:leatherPixel_[fx];
+        if(!v){std::vector<D3D_SHADER_MACRO> macros{{"VERTEX_SHADER","1"},{"LIGHT_REGISTER","c5"},{fabric?"SKIN_AFFINE":"SKIN_LINEAR","1"},{"PIXEL_LIGHT","1"},{"LEATHER","1"}};
+            if(!fabric&&pose)macros.push_back({"SKIN_POSE","1"});if(fx)macros.push_back({"FX_LIGHT","1"});macros.push_back({nullptr,nullptr});ID3DBlob* code=nullptr;
             if(SUCCEEDED(build(macros,"vs_3_0",&code)))d->CreateVertexShader(static_cast<const DWORD*>(code->GetBufferPointer()),&v);
             if(code)code->Release();}
-        if(v&&!p){std::vector<D3D_SHADER_MACRO> macros{{"LIGHT_REGISTER","c2"},{"PIXEL_LIGHT","1"},{"LEATHER","1"}};if(fx)macros.push_back({"FX_LIGHT","1"});macros.push_back({nullptr,nullptr});ID3DBlob* code=nullptr;
+        if(v&&!p){std::vector<D3D_SHADER_MACRO> macros{{"LIGHT_REGISTER","c2"},{"PIXEL_LIGHT","1"},{"LEATHER","1"}};
+            if(fabric)macros.push_back({"FABRIC","1"});if(regina)macros.push_back({"REGINA","1"});if(fx)macros.push_back({"FX_LIGHT","1"});macros.push_back({nullptr,nullptr});ID3DBlob* code=nullptr;
             if(SUCCEEDED(build(macros,"ps_3_0",&code)))d->CreatePixelShader(static_cast<const DWORD*>(code->GetBufferPointer()),&p);
             if(code)code->Release();}
-        if(!v||!p){leatherFailed_=true;return false;}
+        if(!v||!p){failed=true;return false;}
         vertex=v;pixel=p;return true;
     }
 };

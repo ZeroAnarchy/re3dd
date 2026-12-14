@@ -1,7 +1,7 @@
 #pragma once
 // Bounded, opt-in diagnostics only. The hook supplies a coherent native snapshot;
 // write after the sequence, never modify native pose, animation or saved progress.
-static std::string recordModelPoseSequence(const re3bridge::ActorContext& context,const char* mode,const re3shoulder::Factors* shoulder=nullptr){
+static std::string recordModelPoseSequence(const re3bridge::ActorContext& context,const char* mode,const re3shoulder::Factors* shoulder,const std::vector<re3model::Matrix3x4>& shown){
     static std::string label;static unsigned target=0,stride=0,count=0;static uint32_t previous=0;
     static std::vector<std::string> rows;
     if(!GetPrivateProfileIntA("pilot","debug_warp",0,(root+"\\pilot.ini").c_str()))return {};
@@ -23,6 +23,11 @@ static std::string recordModelPoseSequence(const re3bridge::ActorContext& contex
     for(unsigned i=0;i<15;i++){if(i)out<<",";out<<context.bones[i].flags;}out<<"],\"part_render_attributes\":[";
     for(unsigned i=0;i<15;i++){if(i)out<<",";out<<context.bones[i].renderAttributes;}out<<"],\"projection_h\":"<<re3bridge::detail::Read<uint16_t>(context.gte.data(),0x78)<<",\"zsf3\":"<<re3bridge::detail::Read<int16_t>(context.gte.data(),0x80);
     if(shoulder)out<<",\"shoulder_corrective_factors\":["<<shoulder->side[0]<<","<<shoulder->side[1]<<"],\"raised_arm_corrective_factors\":["<<shoulder->raised[0]<<","<<shoulder->raised[1]<<"]";
+    if(shown.size()==15){
+        out<<",\"shown_head\":[";
+        for(int i=0;i<12;++i){if(i)out<<",";out<<shown[1].m[i];}
+        out<<"]";
+    }
     out<<"}";
     rows.push_back(out.str());std::string capture;if(stride&&count%stride==0)capture="SEQ-"+label+"-"+std::to_string(count);++count;
     if(count==target){CreateDirectoryA((root+"/pose-sequences").c_str(),nullptr);std::ofstream file(root+"/pose-sequences/"+label+".json");file<<"{\"schema\":\"native-pose-sequence-v1\",\"coordinate_space\":\"world Y-down row-major3x4 column-vector\",\"capture_stride\":"<<stride<<",\"frames\":[";

@@ -32,7 +32,8 @@ inline UINT StripRows(UINT w, UINT h, UINT levels) {
     return levels > 1 ? (std::min)(rows, h) : rows;
 }
 
-inline HRESULT Upload(IDirect3DDevice9* d, void** deviceTable, TableFn table, IWICBitmapSource* source, UINT w, UINT h, UINT levels, IDirect3DTexture9* out) {
+using ColourPass = void (*)(void*,unsigned,unsigned,int);
+inline HRESULT Upload(IDirect3DDevice9* d, void** deviceTable, TableFn table, IWICBitmapSource* source, UINT w, UINT h, UINT levels, IDirect3DTexture9* out, ColourPass colourPass=nullptr) {
     using CreateOffscreenFn = HRESULT(STDMETHODCALLTYPE*)(IDirect3DDevice9*, UINT, UINT, D3DFORMAT, D3DPOOL, IDirect3DSurface9**, HANDLE*);
     using UpdateSurfaceFn = HRESULT(STDMETHODCALLTYPE*)(IDirect3DDevice9*, IDirect3DSurface9*, const RECT*, IDirect3DSurface9*, const POINT*);
     using GetSurfaceFn = HRESULT(STDMETHODCALLTYPE*)(IDirect3DTexture9*, UINT, IDirect3DSurface9**);
@@ -59,6 +60,7 @@ inline HRESULT Upload(IDirect3DDevice9* d, void** deviceTable, TableFn table, IW
             if (!l) {
                 const WICRect rect{0, INT(y0), INT(w), INT(count)};
                 hr = source->CopyPixels(&rect, UINT(lr[0].Pitch), UINT(lr[0].Pitch) * count, (BYTE*)lr[0].pBits);
+                if(SUCCEEDED(hr)&&colourPass)colourPass(lr[0].pBits,w,count,lr[0].Pitch);
                 continue;
             }
             const UINT lw = (std::max)(1u, w >> (l - 1)), nw = (std::max)(1u, w >> l), nh = count >> l;

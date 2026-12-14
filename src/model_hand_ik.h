@@ -61,25 +61,35 @@ inline void AxisAngle(Vec3 a,float r[9]){
 }
 // wrist 7 toward the world pose target by f: position lerp, rotation lerp re-orthonormalised at the native scale, arm by
 // the two-bone IK of re3grip::LockLeftGrip
-inline bool Reach(std::vector<Matrix3x4>& b,const Matrix3x4& target,float f){
+inline bool Reach(std::vector<Matrix3x4>& b,const Matrix3x4& target,float f,unsigned arm=5,float align=0){
+    if((arm!=2&&arm!=5)||b.size()<=arm+2||f<=0)return false;
     using namespace re3grip;
-    const Vec3 pw=Origin(b[7]),goal=pw*(1-f)+Origin(target)*f;
-    Vec3 c0{b[7].m[0]*(1-f)+target.m[0]*f,b[7].m[4]*(1-f)+target.m[4]*f,b[7].m[8]*(1-f)+target.m[8]*f};
-    Vec3 c1{b[7].m[1]*(1-f)+target.m[1]*f,b[7].m[5]*(1-f)+target.m[5]*f,b[7].m[9]*(1-f)+target.m[9]*f};
-    const float scale=Length(Vec3{b[7].m[0],b[7].m[4],b[7].m[8]});
+    auto& upper=b[arm]; auto& fore=b[arm+1]; auto& wristPose=b[arm+2];
+    const Vec3 pw=Origin(wristPose),goal=pw*(1-f)+Origin(target)*f;
+    Vec3 c0{wristPose.m[0]*(1-f)+target.m[0]*f,wristPose.m[4]*(1-f)+target.m[4]*f,wristPose.m[8]*(1-f)+target.m[8]*f};
+    Vec3 c1{wristPose.m[1]*(1-f)+target.m[1]*f,wristPose.m[5]*(1-f)+target.m[5]*f,wristPose.m[9]*(1-f)+target.m[9]*f};
+    const float scale=Length(Vec3{wristPose.m[0],wristPose.m[4],wristPose.m[8]});
     if(Length(c0)<1e-6f)return false;c0=Normalize(c0);c1=c1-c0*Dot(c1,c0);if(Length(c1)<1e-6f)return false;c1=Normalize(c1);const Vec3 c2=Cross(c0,c1);
-    const Vec3 ps=Origin(b[5]),pe=Origin(b[6]);
+    const Vec3 ps=Origin(upper),pe=Origin(fore);
     const float la=Length(pe-ps),lb=Length(pw-pe);if(la<1e-3f||lb<1e-3f)return false;
     const Vec3 dv=goal-ps;const float dlen=(std::max)(std::fabs(la-lb)+1e-3f,(std::min)(la+lb-1e-3f,Length(dv)));
     const Vec3 dn=Normalize(dv);Vec3 pole=(pe-ps)-dn*Dot(pe-ps,dn);if(Length(pole)<1e-4f)return false;pole=Normalize(pole);
+    // Optional correction of the elbow plane for an overhand pose. The new
+    // pole is normal to the shoulder-wrist axis. Never change either length.
+    if(align>0){
+        const Vec3 back=dn*Dot(c1,dn)-c1;
+        const float w=Clamp01(align*f)*Clamp01(4.f*Length(back));
+        const Vec3 blend=pole*(1-w)+Normalize(back)*w;
+        if(Length(blend)>1.e-3f)pole=Normalize(blend);
+    }
     const float ca=(la*la+dlen*dlen-lb*lb)/(2*la*dlen),sa=std::sqrt((std::max)(0.f,1-ca*ca));
     const Vec3 pe2=ps+dn*(la*ca)+pole*(la*sa);
     float r1[9];RotationBetween(pe-ps,pe2-ps,r1);
-    RotateLinear(r1,b[5]);RotateLinear(r1,b[6]);b[6].m[3]=pe2.x;b[6].m[7]=pe2.y;b[6].m[11]=pe2.z;
+    RotateLinear(r1,upper);RotateLinear(r1,fore);fore.m[3]=pe2.x;fore.m[7]=pe2.y;fore.m[11]=pe2.z;
     const Vec3 pw1=pe2+re3grip::Apply(r1,pw-pe),wrist=ps+dn*dlen;
-    float r2[9];RotationBetween(pw1-pe2,wrist-pe2,r2);RotateLinear(r2,b[6]);
-    for(int i=0;i<3;++i){b[7].m[i*4+0]=(&c0.x)[i]*scale;b[7].m[i*4+1]=(&c1.x)[i]*scale;b[7].m[i*4+2]=(&c2.x)[i]*scale;}
-    b[7].m[3]=wrist.x;b[7].m[7]=wrist.y;b[7].m[11]=wrist.z;
+    float r2[9];RotationBetween(pw1-pe2,wrist-pe2,r2);RotateLinear(r2,fore);
+    for(int i=0;i<3;++i){wristPose.m[i*4+0]=(&c0.x)[i]*scale;wristPose.m[i*4+1]=(&c1.x)[i]*scale;wristPose.m[i*4+2]=(&c2.x)[i]*scale;}
+    wristPose.m[3]=wrist.x;wristPose.m[7]=wrist.y;wristPose.m[11]=wrist.z;
     return true;
 }
 // Fix 2026-10-25c follow-up: both arms (2-4 right, 5-7 left) turned down by <degrees> rigidly about the shoulder line, so

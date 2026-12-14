@@ -1,210 +1,521 @@
-﻿param([string]$GamePath, [switch]$Quiet)
-# Resident Evil 3DD Mod: installs the mod over the GOG version (1.0 hotfix4) or the Steam version (app 4249120, English) of
-# Resident Evil 3.
-#   Install.cmd                     - finds the game (the folder above the patch, GOG registry, Steam), asks, installs
-#   Install.cmd "D:\Games\RE3"      - installs into the given folder (for Steam: the game folder or its english folder)
-# Copies files\* into the game folder, checks every file against tools\files.sha256 and sets bio3.ini Width/Height to the
-# render size of files\pilot.ini (render_width/render_height; 2560x1920 when absent, Lite 1440x1080). The game keeps its own
-# movies, Movie= is not touched. The original bio3.ini (and a foreign d3d9.dll, if any) is kept in <game>\3DD-Mod, together
-# with Uninstall.cmd. Game files are never changed.
-# Steam (02.11.2026): the Steam folder holds the GOG English files in english\ (the exes are the same GOG builds wrapped by
-# Steam's protection), so the mod goes into <Steam game folder>\english; the other languages are other exe builds.
-# Messages are Russian on a Russian/Ukrainian/Belarusian/Kazakh Windows, English otherwise.
+﻿param([string]$GamePath, [switch]$Quiet, [switch]$Update)
+# 3DD 1.60, Windows PowerShell 5.1. The full installer and the 1.50 updater share this file.
+# Only a complete release manifest is written to the game. The two update lists describe
+# the files in this download and never serve as an ownership or deletion list.
 $ErrorActionPreference = 'Stop'
-$patchRoot = Split-Path $PSScriptRoot -Parent
-$filesRoot = Join-Path $patchRoot 'files'
-$manifestPath = Join-Path $PSScriptRoot 'files.sha256'
-$version = Get-Content -LiteralPath (Join-Path $PSScriptRoot 'version.txt') -TotalCount 1
-$wrapperHash = '0058B1EDDA05C709702D0CB5346EB866F34FF780DB52EAE27C5495A20C0CA1B9'   # GOG ddraw.dll, the same in the Steam version
+$tools = $PSScriptRoot
+$root = Split-Path $tools -Parent
+$delta = $Update -or [IO.File]::Exists("$tools\Update-3DD.ps1") -or [IO.Directory]::Exists("$tools\full") -or [IO.Directory]::Exists("$tools\lite")
+$isRu = (Get-UICulture).TwoLetterISOLanguageName -in @('ru','uk','be','kk')
 $builds = [ordered]@{
-  'GOG'   = [ordered]@{ 'ResidentEvil3.exe' = 'F6AB367F757E6EE76695BC0D3E26957FB4E0A72A6E29F69CB3BC90EFD35123EC'; 'RE3_MERCE.exe' = 'E409166C7D70C40A561412057E48F16979F37CBF20FA18977D9DB00DE0127A8B' }
-  'Steam' = [ordered]@{ 'ResidentEvil3.exe' = 'CA2E08CD59BF0D4729CFB1D969E1DCD791C3F65F865D9731CB50E2B98C81144F'; 'RE3_MERCE.exe' = '6A43DCB1BB045B173A6D52AB3E1DE4895CDF6B1246F23EEE73EA874951F16EDA' }
+  GOG   = @('F6AB367F757E6EE76695BC0D3E26957FB4E0A72A6E29F69CB3BC90EFD35123EC','E409166C7D70C40A561412057E48F16979F37CBF20FA18977D9DB00DE0127A8B')
+  Steam = @('CA2E08CD59BF0D4729CFB1D969E1DCD791C3F65F865D9731CB50E2B98C81144F','6A43DCB1BB045B173A6D52AB3E1DE4895CDF6B1246F23EEE73EA874951F16EDA')
 }
-$steamApp = '4249120'
-$isRu = (Get-UICulture).TwoLetterISOLanguageName -in @('ru', 'uk', 'be', 'kk')
-
+$ddrawHash = '0058B1EDDA05C709702D0CB5346EB866F34FF780DB52EAE27C5495A20C0CA1B9'
+$dll150 = '5a7b9512d586b4234fa863050a81422c0e81f14acf19a74371c6393751c6d61c'
+$base150 = @{
+  full = '3b17f02e32712d3050c33c4c088e0cb32efe88e7b6f8a313739b627fa81f0434'
+  lite = 'bc836ad3f78a1e9121af8078cd60fca4a1d2cbf85b4cf0b132cfee90d068cbe5'
+}
+$sha = [Security.Cryptography.SHA256]::Create()
+$lock = $null
 function L([string]$en, [string]$ru) { if ($isRu) { $ru } else { $en } }
-function Say([string]$text, [string]$color = 'Gray') { Write-Host $text -ForegroundColor $color }
-function Finish([int]$code) { if (-not $Quiet) { [void](Read-Host (L 'Press Enter to close this window' 'Нажмите Enter, чтобы закрыть окно')) }; exit $code }
-function Fail([string]$text) { Say ''; Say ((L 'ERROR: ' 'ОШИБКА: ') + $text) Red; Say (L 'The mod was not installed (the game files are unchanged).' 'Мод не установлен (файлы игры не изменены).') Red; Finish 1 }
-function IsGame([string]$path) { $path -and (Test-Path -LiteralPath (Join-Path $path 'ResidentEvil3.exe') -PathType Leaf) }
-function Ask([string]$question) { if ($Quiet) { return $true }; $a = Read-Host "$question (Y/N)"; return $a -match '^\s*[YyДд]' }
-# A Steam game folder (4249120_Launcher.exe next to english\) -> its english folder
-function GameFolder([string]$path) {
-  if (-not $path) { return $null }
-  if (-not (IsGame $path) -and (IsGame (Join-Path $path 'english'))) { return (Join-Path $path 'english') }
-  return $path
+function Say([string]$s, [string]$color='Gray') { Write-Host $s -ForegroundColor $color }
+function Finish([int]$code) {
+  if ($lock) { $lock.Dispose() }
+  if (-not $Quiet) { [void](Read-Host (L 'Press Enter to close this window' 'Нажмите Enter, чтобы закрыть окно')) }
+  exit $code
 }
-function SteamFolders {
-  $out = @()
-  foreach ($key in "HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\Steam App $steamApp", "HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\Steam App $steamApp") {
-    $p = (Get-ItemProperty -LiteralPath $key -ErrorAction SilentlyContinue).InstallLocation; if ($p) { $out += $p }
+function Confirm-Step([string]$s) { if ($Quiet) { return $true }; return (Read-Host "$s (Y/N)") -match '^\s*[YyДд]' }
+function Get-Digest([string]$path) {
+  $f = [IO.File]::OpenRead($path)
+  try { return [BitConverter]::ToString($sha.ComputeHash($f)).Replace('-','') } finally { $f.Dispose() }
+}
+# Never Join-Path or Resolve-Path against an unchecked drive: Steam's libraryfolders.vdf and
+# the uninstall registry often contain old or removable drives, even for a working GOG game.
+function Resolve-GameFolder([string]$candidate) {
+  if ([string]::IsNullOrWhiteSpace($candidate)) { return }
+  try {
+    $p = $candidate.Trim().Trim('"').Trim()
+    if (-not [IO.Path]::IsPathRooted($p)) { $p = [IO.Path]::Combine($PWD.ProviderPath, $p) }
+    $p = [IO.Path]::GetFullPath($p)
+    if ([IO.File]::Exists($p) -and [IO.Path]::GetFileName($p) -in @('ResidentEvil3.exe','RE3Launcher.exe','4249120_Launcher.exe','RE3_MERCE.exe')) {
+      $p = [IO.Path]::GetDirectoryName($p)
+    }
+    if (-not [IO.Directory]::Exists($p)) { return }
+    $p = $p.TrimEnd('\')
+    if ([IO.File]::Exists("$p\ResidentEvil3.exe")) { return $p }
+    if ([IO.File]::Exists("$p\english\ResidentEvil3.exe")) { return "$p\english" }
+  } catch { return }
+}
+function Get-SteamFolders([string]$steam) {
+  if (-not $steam) { return }
+  $libs = @($steam.Replace('/','\'))
+  try {
+    $vdf = "$steam\steamapps\libraryfolders.vdf"
+    if ([IO.File]::Exists($vdf)) {
+      foreach ($m in [regex]::Matches([IO.File]::ReadAllText($vdf), '"path"\s+"([^"]+)"')) {
+        $libs += $m.Groups[1].Value.Replace('\\','\')
+      }
+    }
+  } catch { }  # A locked or malformed library list doesn't invalidate the main Steam directory.
+  foreach ($lib in $libs) {
+    try {
+      if (-not [IO.Directory]::Exists($lib)) { continue }
+      $acf = "$lib\steamapps\appmanifest_4249120.acf"
+      if (-not [IO.File]::Exists($acf)) { continue }
+      $m = [regex]::Match([IO.File]::ReadAllText($acf), '"installdir"\s+"([^"\\/]+)"')
+      if ($m.Success) { "$lib\steamapps\common\$($m.Groups[1].Value)" }
+    } catch { continue }
   }
-  $steam = (Get-ItemProperty -LiteralPath 'HKCU:\Software\Valve\Steam' -ErrorAction SilentlyContinue).SteamPath
-  if ($steam) {
-    $libs = @($steam.Replace('/', '\'))
-    $vdf = Join-Path $steam 'steamapps\libraryfolders.vdf'
-    if (Test-Path -LiteralPath $vdf) { foreach ($m in [regex]::Matches([IO.File]::ReadAllText($vdf), '"path"\s+"([^"]+)"')) { $libs += $m.Groups[1].Value.Replace('\\', '\') } }
-    foreach ($lib in $libs) {
-      $acf = Join-Path $lib "steamapps\appmanifest_$steamApp.acf"
-      if (Test-Path -LiteralPath $acf) { $m = [regex]::Match([IO.File]::ReadAllText($acf), '"installdir"\s+"([^"]+)"'); if ($m.Success) { $out += (Join-Path $lib ('steamapps\common\' + $m.Groups[1].Value)) } }
+}
+function Select-GameFolder([string]$requested) {
+  $options = [ordered]@{}
+  $manual = L 'Choose the English GOG or Steam folder (4249120_Biohazard3 or its english folder).' 'Выберите папку английской версии GOG или Steam (4249120_Biohazard3 или вложенную папку english).'
+  if ($requested) {
+    $path = Resolve-GameFolder $requested
+    if ($path) { return $path }
+    if ($Quiet) { throw "$manual $requested" }
+    Say ((L 'Game not found in ' 'Игра не найдена в ') + $requested) Yellow
+  } else {
+    $near = Resolve-GameFolder ([IO.Path]::GetDirectoryName($root))
+    if ($near -and (-not $delta -or [IO.File]::Exists("$near\3DD-Mod\installed-files.sha256"))) { return $near }
+    foreach ($key in 'HKLM:\SOFTWARE\WOW6432Node\GOG.com\Games\1266089300','HKLM:\SOFTWARE\GOG.com\Games\1266089300') {
+      $path = Resolve-GameFolder (Get-ItemProperty -LiteralPath $key -ErrorAction SilentlyContinue).path
+      if ($path) { $options[$path]='GOG' }
+    }
+    foreach ($key in 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\Steam App 4249120','HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\Steam App 4249120') {
+      $path = Resolve-GameFolder (Get-ItemProperty -LiteralPath $key -ErrorAction SilentlyContinue).InstallLocation
+      if ($path) { $options[$path]='Steam' }
+    }
+    foreach ($p in Get-SteamFolders (Get-ItemProperty -LiteralPath 'HKCU:\Software\Valve\Steam' -ErrorAction SilentlyContinue).SteamPath) {
+      $path = Resolve-GameFolder $p
+      if ($path) { $options[$path]='Steam' }
+    }
+    if ($Quiet -and $options.Count -eq 1) { return @($options.Keys)[0] }
+    if ($options.Count -and -not $Quiet) {
+      $paths = @($options.Keys)
+      for ($i=0; $i -lt $paths.Count; $i++) {
+        $p = $paths[$i]
+        $tag = if ([IO.File]::Exists("$p\3DD-Mod\version.txt")) { Get-Content -LiteralPath "$p\3DD-Mod\version.txt" -TotalCount 1 -ErrorAction SilentlyContinue } else { '' }
+        Say ("  {0}) {1} {2}  {3}" -f ($i+1),$options[$p],$p,$tag)
+      }
+      Say (L '  0) Choose another folder' '  0) Выбрать другую папку')
+      while ($true) {
+        $num = Read-Host (L 'Choose a folder number or press Enter to cancel' 'Введите номер папки или нажмите Enter для отмены')
+        if ([string]::IsNullOrWhiteSpace($num)) { Finish 0 }
+        if ($num -eq '0') { break }
+        if ($num -match '^[1-9]\d{0,2}$' -and [int]$num -le $paths.Count) { return $paths[[int]$num-1] }
+      }
     }
   }
-  return $out
+  if ($Quiet) { throw $manual }
+  Say $manual
+  Add-Type -AssemblyName System.Windows.Forms
+  $dialog = New-Object System.Windows.Forms.FolderBrowserDialog
+  $dialog.Description = $manual
+  $dialog.ShowNewFolderButton = $false
+  try {
+    while ($dialog.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
+      $p = Resolve-GameFolder $dialog.SelectedPath
+      if ($p) { return $p }
+      Say ((L 'ResidentEvil3.exe not found in ' 'Файл ResidentEvil3.exe не найден в ') + $dialog.SelectedPath) Yellow
+    }
+    Finish 0
+  } finally { $dialog.Dispose() }
+}
+function Assert-GameClosed {
+  $running = @(Get-Process -Name ResidentEvil3,RE3_MERCE,RE3Launcher,4249120_Launcher -ErrorAction SilentlyContinue | Where-Object {
+    $_.Path -and ($_.Path.StartsWith("$GamePath\", [StringComparison]::OrdinalIgnoreCase) -or ($edition -eq 'Steam' -and $_.Path -eq "$parent\4249120_Launcher.exe"))
+  })
+  if ($running.Count) { throw (L 'Close the game and launcher, then try again.' 'Закройте игру и лаунчер, затем повторите установку.') }
+}
+# Explicit ownership boundary. An old list must never grant removal rights to saves, game files or player-supplied media.
+$payloadRx = '^(?:d3d9\.dll|pilot\.ini|ui-raw16\.txt|(?:model-pack|ui-pack|pack)\\[a-z0-9_+.-]+(?:\\[a-z0-9_+.-]+)*|3DD-Movies\\README-movies\.(?:en|ru)\.txt|3DD-Voice\\(?:README-voice\.(?:en|ru)\.txt|clips\.tsv|speakers\.ini))$'
+$serviceRx = '^(?:bio3\.ini|3DD-Mod\\(?:installed-files\.sha256|Uninstall-3DD\.ps1|Uninstall\.cmd|version\.txt|README\.txt|ПРОЧТИ\.txt|(?:bio3\.ini|d3d9\.dll|pilot\.ini)\.original))$'
+function Read-Manifest([string]$path) {
+  $list = @{}
+  foreach ($line in [IO.File]::ReadAllLines($path)) {
+    if (-not $line.Trim()) { continue }
+    $f = $line.Split([char]9)
+    if ($f.Count -ne 3 -or $f[0] -notmatch '^[0-9A-F]{64}$' -or $f[1] -notmatch '^\d{1,12}$' -or
+        $f[2] -notmatch $payloadRx -or $f[2] -match '\.(?:\\|$)' -or $list.ContainsKey($f[2])) { throw "Invalid manifest $path" }
+    $list[$f[2]] = [pscustomobject]@{ Path=$f[2]; Hash=$f[0]; Size=[int64]$f[1] }
+  }
+  return $list
+}
+function Assert-RegularPath([string]$path) {
+  # Skip already checked parents during this pass; the caller resets the cache before committing.
+  while ($path.Length -gt $GamePath.Length -and $seen.Add($path)) {
+    try {
+      if ([IO.File]::GetAttributes($path) -band [IO.FileAttributes]::ReparsePoint) { throw "Link under the game folder: $path" }
+    } catch [IO.FileNotFoundException] { } catch [IO.DirectoryNotFoundException] { }
+    $path = [IO.Path]::GetDirectoryName($path)
+  }
+}
+function Assert-Required([string]$path) {
+  if (-not [IO.File]::Exists($path)) { throw ((L 'Missing file. ' 'Отсутствует файл. ') + $path) }
+}
+function Assert-FullManifest($list) {
+  foreach ($key in 'pilot.ini','d3d9.dll','ui-raw16.txt','model-pack\actors.txt') {
+    if (-not $list.ContainsKey($key)) { throw "Incomplete files.sha256 ($key)" }
+  }
+  if (-not ($list.Keys -like 'pack\*') -or -not ($list.Keys -like 'ui-pack\*')) { throw 'Incomplete files.sha256 (2D)' }
+}
+
+# Binary-preserving INI edits, including Cyrillic in local Windows encodings.
+$latin = [Text.Encoding]::GetEncoding(28591)
+function Read-Ini([string]$path) {
+  $bytes = [IO.File]::ReadAllBytes($path)
+  if ($bytes -contains 0) { throw ((L 'Expected a single-byte or UTF-8 configuration. ' 'Нужна однобайтовая кодировка или UTF-8. ') + $path) }
+  return $latin.GetString($bytes)
+}
+function Get-IniSection([string]$s, [string]$section) {
+  $m = [regex]::Match($s,"(?ims)^(?:\xEF\xBB\xBF)?[ \t]*\[$section\][ \t]*\r?$.*?(?=^[ \t]*\[|\z)")
+  if (-not $m.Success) { throw "Missing [$section] in the configuration" }
+  return $m
+}
+function Get-Render([string]$s) {
+  $s = (Get-IniSection $s 'pilot').Value
+  $mw = [regex]::Match($s,'(?im)^[ \t]*render_width[ \t]*=[ \t]*(\d+)')
+  $mh = [regex]::Match($s,'(?im)^[ \t]*render_height[ \t]*=[ \t]*(\d+)')
+  $w = if ($mw.Success) { [int]$mw.Groups[1].Value } else { 2560 }
+  $h = if ($mh.Success) { [int]$mh.Groups[1].Value } else { 1920 }
+  if ($w -lt 640 -or $w -gt 4096 -or $w%4 -or $w*3 -ne $h*4) { return 2560,1920 }
+  return $w,$h
+}
+function Set-Render([string]$s, [int]$w, [int]$h) {
+  $section = Get-IniSection $s 'pilot'
+  $text = [regex]::Replace($section.Value,'(?im)^[ \t]*render_(?:width|height)[ \t]*=[^\r\n]*(?:\r?\n|$)','')
+  if ($w -ne 2560 -or $h -ne 1920) {
+    $nl = [Environment]::NewLine
+    $text = [regex]::Replace($text,'(?im)\[pilot\][ \t]*(?=\r?$)',"[pilot]$($nl)render_width=$w$($nl)render_height=$h")
+  }
+  return $s.Remove($section.Index,$section.Length).Insert($section.Index,$text)
+}
+function Set-BioRender([string]$s, [int]$w, [int]$h) {
+  $values = @{Width=$w;Height=$h}
+  $section=Get-IniSection $s 'Fullscreen'
+  $text=$section.Value
+  foreach ($key in $values.Keys) {
+    $rx = "(?im)^([ \t]*$key[ \t]*=[ \t]*)\d+"
+    if (-not [regex]::IsMatch($text,$rx)) { throw "Missing $key in bio3.ini" }
+    $text = [regex]::Replace($text,$rx,('$'+'{1}'+$values[$key]))
+  }
+  return $s.Remove($section.Index,$section.Length).Insert($section.Index,$text)
+}
+# All pending files are on the game volume. Moving old -> backup and new -> target
+# avoids modifying files in place, and rollback works on file systems without ReplaceFile.
+function Add-Change([string]$rel, [string]$source, [string]$hash, [int64]$size, [byte[]]$bytes=$null) {
+  if ($rel -notmatch $payloadRx -and $rel -notmatch $serviceRx) { throw "Unexpected destination $rel" }
+  $dst = "$GamePath\$rel"
+  Assert-RegularPath $dst
+  if ([IO.Directory]::Exists($dst)) { throw "File expected at $dst" }
+  if ($bytes) { $hash = [BitConverter]::ToString($sha.ComputeHash($bytes)).Replace('-',''); $size=$bytes.Length }
+  if ($source) {
+    $info = [IO.FileInfo]::new($source)
+    if (-not $info.Exists -or $info.Length -ne $size -or ($info.Attributes -band [IO.FileAttributes]::ReparsePoint)) { throw "Missing or corrupt source $rel" }
+  }
+  $before = '-'
+  if ([IO.File]::Exists($dst)) {
+    $before = Get-Digest $dst
+    if ($before -eq $hash) { return }
+  }
+  $plan.Add([pscustomobject]@{ Path=$rel; Source=$source; Before=$before; After=$hash; Size=$size; Bytes=$bytes })
+}
+function Add-ServiceFile([string]$rel, [string]$source) {
+  Assert-Required $source
+  Add-Change $rel $source (Get-Digest $source) ([IO.FileInfo]::new($source).Length)
+}
+function Clear-Transaction {
+  if (-not [IO.Directory]::Exists($pending)) { return }
+  # Stage cleanup must never follow a link or remove another program's files.
+  foreach ($f in [IO.Directory]::GetFileSystemEntries($pending)) {
+    $name = [IO.Path]::GetFileName($f)
+    if ($name -notmatch '^(?:new|old)-[0-9]+$|^(?:changes|directories|applied|active)$' -or
+        ([IO.File]::GetAttributes($f) -band ([IO.FileAttributes]::ReparsePoint -bor [IO.FileAttributes]::Directory))) { throw "Unexpected file in $pending" }
+  }
+  # Always remove the in-progress marker first once a rollback or commit has finished.
+  [IO.File]::Delete("$pending\active")
+  foreach ($f in [IO.Directory]::GetFiles($pending)) { [IO.File]::Delete($f) }
+  [IO.Directory]::Delete($pending)
+}
+function Restore-Transaction {
+  if (-not [IO.Directory]::Exists($pending)) { return }
+  if ([IO.File]::Exists("$pending\active") -and -not [IO.File]::Exists("$pending\applied")) {
+    Say (L 'Restoring the previous files after an interrupted installation...' 'Восстанавливаем прежние файлы после прерванной установки…') Yellow
+    $seen.Clear()
+    $rows = [IO.File]::ReadAllLines("$pending\changes")
+    for ($i=$rows.Count-1; $i -ge 0; --$i) {
+      $rel,$before,$after = $rows[$i].Split([char]9)
+      if (($rel -notmatch $payloadRx -and $rel -notmatch $serviceRx) -or $rel -match '\.(?:\\|$)' -or
+          $before -notmatch '^(-|[0-9A-F]{64})$' -or $after -notmatch '^(-|[0-9A-F]{64})$') { throw 'Invalid transaction record' }
+      $dst="$GamePath\$rel"; $orig="$pending\old-$i"; $next="$pending\new-$i"
+      if ($before -ne '-' -and -not [IO.File]::Exists($orig)) { continue } # Not yet moved, or already restored.
+      Assert-RegularPath $dst
+      if ($before -ne '-') {
+        Assert-RegularPath $orig
+        if ((Get-Digest $orig) -ne $before) { throw "Incorrect backup checksum $rel" }
+      }
+      if ([IO.File]::Exists($dst)) {
+        if ([IO.File]::Exists($next) -and $before -eq '-') { continue } # Existing file created by somebody else, never touched.
+        if ((Get-Digest $dst) -ne $after) { throw "A file changed during recovery. $dst" }
+        [IO.File]::Delete($dst)
+      }
+      if ($before -ne '-') { [IO.File]::Move($orig,$dst) }
+    }
+    foreach ($rel in [IO.File]::ReadAllLines("$pending\directories")) {
+      if ("$rel\placeholder" -notmatch $payloadRx -and $rel -notin @('3DD-Movies','3DD-Voice')) { continue }
+      if ($rel -match '\.(?:\\|$)') { continue }
+      $dir = "$GamePath\$rel"
+      Assert-RegularPath $dir
+      if ([IO.Directory]::Exists($dir) -and -not [IO.Directory]::GetFileSystemEntries($dir).Length) { [IO.Directory]::Delete($dir) }
+    }
+    Say (L 'Previous files restored.' 'Прежние файлы восстановлены.')
+  }
+  Clear-Transaction
+}
+function Invoke-Transaction {
+  if (-not $plan.Count) { return }
+  $drive = [IO.DriveInfo]::new([IO.Path]::GetPathRoot($GamePath))
+  $need = [int64](64MB)
+  foreach ($op in $plan) { $need += $op.Size + 4096 }
+  if ($drive.AvailableFreeSpace -lt $need) {
+    $gb=[math]::Ceiling($need/100MB)/10
+    throw (L "At least $gb GiB must be free on $($drive.Name)" "На диске $($drive.Name) нужно освободить не менее $gb ГиБ.")
+  }
+  $rows = [Collections.Generic.List[string]]::new()
+  $dirs = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+  $tab=[char]9
+  [void][IO.Directory]::CreateDirectory($pending)
+  try {
+    Say (L 'Checking and staging files...' 'Проверяем и подготавливаем файлы…')
+    for ($i=0; $i -lt $plan.Count; ++$i) {
+      $op=$plan[$i]; $next="$pending\new-$i"
+      if (-not $Quiet -and $i%100 -eq 0) { Write-Progress -Activity '3DD' -Status "$i / $($plan.Count)" -PercentComplete (100*$i/$plan.Count) }
+      if ($op.After -ne '-') {
+        if ($op.Bytes) { [IO.File]::WriteAllBytes($next,$op.Bytes) }
+        else { [IO.File]::Copy($op.Source,$next); [IO.File]::SetAttributes($next,[IO.FileAttributes]::Normal) }
+        if ((Get-Digest $next) -ne $op.After) { throw ((L 'Checksum error. ' 'Ошибка контрольной суммы. ') + $op.Path) }
+        $dir = [IO.Path]::GetDirectoryName($op.Path)
+        while ($dir -and -not [IO.Directory]::Exists("$GamePath\$dir") -and $dirs.Add($dir)) { $dir = [IO.Path]::GetDirectoryName($dir) }
+      }
+      $rows.Add($op.Path+$tab+$op.Before+$tab+$op.After)
+    }
+    if (-not $Quiet) { Write-Progress -Activity '3DD' -Completed }
+    [IO.File]::WriteAllLines("$pending\changes", $rows.ToArray())
+    [IO.File]::WriteAllLines("$pending\directories", [string[]]@($dirs | Sort-Object Length -Descending))
+    Assert-GameClosed
+    [IO.File]::WriteAllText("$pending\active",'1')
+    Say (L 'Applying verified files...' 'Устанавливаем проверенные файлы…')
+    $seen.Clear()
+    for ($i=0; $i -lt $plan.Count; ++$i) {
+      $op=$plan[$i]; $dst="$GamePath\$($op.Path)"
+      Assert-RegularPath $dst
+      if ($op.Before -ne '-') {
+        if ((Get-Digest $dst) -ne $op.Before) { throw "Destination changed during setup. $dst" }
+        [IO.File]::Move($dst,"$pending\old-$i")
+      }
+      if ($op.After -ne '-') {
+        [void][IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($dst))
+        [IO.File]::Move("$pending\new-$i",$dst)
+        if ($delta -and (Get-Digest $dst) -ne $op.After) { throw "Write verification failed. $dst" }
+      }
+    }
+    [IO.File]::WriteAllText("$pending\applied",'1')
+  } catch {
+    $err = $_.Exception.Message
+    try { Restore-Transaction }
+    catch { throw "$err / $($_.Exception.Message) / $pending" }
+    throw $err
+  }
+  try { Clear-Transaction }
+  catch { Say (L "The installation succeeded. Run setup again to finish cleanup. $pending" "Установка завершена. Для удаления временных файлов повторите запуск. $pending") Yellow }
+}
+
+# Only a verified, unmodified 1.50 Full or Lite manifest can authorize a delta.
+function Add-UpdateFiles {
+  $wrong = L 'This update requires 3DD 1.50 Full or Lite. Please use the complete 1.60 installer for this copy.' 'Для обновления нужна 3DD 1.50 Full или Lite. Для этой копии используйте полную сборку 1.60.'
+  foreach ($path in $installed,"$modDir\version.txt","$GamePath\pilot.ini","$GamePath\d3d9.dll") {
+    Assert-RegularPath $path
+    if (-not [IO.File]::Exists($path)) { throw $wrong }
+  }
+  $current = [IO.File]::ReadAllText("$modDir\version.txt").Trim()
+  $was = Get-Digest $installed
+  $kind = if ($current -match '^1\.(50|60) Lite ') { 'lite' } else { 'full' }
+  $meta = "$tools\$kind"
+  $target = "$meta\files.sha256"
+  $version = [IO.File]::ReadAllText("$meta\version.txt").Trim()
+  $already = ($current -eq $version -and $was -eq (Get-Digest $target))
+  if (-not $already -and ($current -notmatch '^1\.50( Lite)? \(12\.11\.2026, d3d9\.dll 5a7b9512\)$' -or $was -ne $base150[$kind] -or
+      (Get-Digest "$GamePath\d3d9.dll") -ne $dll150)) { throw $wrong }
+  $base = Read-Manifest $installed
+  $final = Read-Manifest $target
+  Assert-FullManifest $final
+  Assert-Release $final $version $kind
+  $common = Read-Manifest "$tools\files.sha256"
+  $special = Read-Manifest "$meta\changes.sha256"
+  foreach ($rel in $special.Keys) { if ($common.ContainsKey($rel)) { throw "Duplicate update entry $rel" } }
+  if (-not $common.ContainsKey('d3d9.dll') -or $common.ContainsKey('pilot.ini') -or $special.ContainsKey('pilot.ini')) { throw 'Incorrect update manifest' }
+  # Check membership in both directions. Missing changes, undeclared removals and an
+  # edition mix-up must stop here, even when they involve a shared file of the same size.
+  foreach ($rel in $base.Keys) {
+    if (-not $final.ContainsKey($rel)) { throw "Missing 1.50 file in new list. $rel" }
+    if ($rel -eq 'pilot.ini') { continue }
+    if (-not $common.ContainsKey($rel) -and -not $special.ContainsKey($rel)) {
+      if ($base[$rel].Hash -ne $final[$rel].Hash -or $base[$rel].Size -ne $final[$rel].Size) { throw "Incomplete update. $rel" }
+      $asset = [IO.FileInfo]::new("$GamePath\$rel")
+      if (-not $asset.Exists -or ($asset.Length -ne $base[$rel].Size -and $rel -ne '3DD-Voice\speakers.ini')) { throw "$wrong ($rel)" }
+    }
+  }
+  foreach ($rel in $final.Keys) {
+    if (-not $base.ContainsKey($rel) -and -not $common.ContainsKey($rel) -and -not $special.ContainsKey($rel)) { throw "Missing update payload. $rel" }
+  }
+  foreach ($set in @($common,$special)) {
+    $from = if ([object]::ReferenceEquals($set,$common)) { "$root\files" } else { "$meta\files" }
+    foreach ($e in $set.Values) {
+      $rel = $e.Path
+      if (-not $final.ContainsKey($rel) -or $e.Hash -ne $final[$rel].Hash -or $e.Size -ne $final[$rel].Size) { throw "Inconsistent update. $rel" }
+      $dst = "$GamePath\$rel"
+      Assert-RegularPath $dst
+      if ($base.ContainsKey($rel)) {
+        if (-not [IO.File]::Exists($dst) -or (Get-Digest $dst) -ne $base[$rel].Hash) { throw "$wrong ($rel)" }
+      } elseif ([IO.File]::Exists($dst) -or [IO.Directory]::Exists($dst)) {
+        throw ((L 'A new file conflicts with an existing file. Nothing was replaced. ' 'Есть посторонний файл с тем же именем. Файлы не заменялись. ') + $rel)
+      }
+      if (-not $already) { Add-Change $rel "$from\$rel" $e.Hash $e.Size }
+    }
+  }
+  if ($already) { Say (L "3DD $version is already installed." "3DD $version уже установлена.") Green; return }
+  Say "3DD 1.50 $kind -> $version"
+  Add-Metadata $meta $meta
+}
+function Assert-Release($list, [string]$version, [string]$kind) {
+  if ($version -notmatch '^1\.60( Lite)? \(\d\d\.\d\d\.\d\d\d\d, d3d9\.dll ([0-9a-f]{8})\)$' -or
+      ([bool]$Matches[1] -ne ($kind -eq 'lite')) -or $Matches[2] -ne $list['d3d9.dll'].Hash.Substring(0,8)) { throw "Unexpected 3DD version. $version" }
+}
+function Add-Metadata([string]$meta, [string]$docs) {
+  foreach ($n in 'Uninstall-3DD.ps1','Uninstall.cmd') { Add-ServiceFile "3DD-Mod\$n" "$tools\$n" }
+  foreach ($n in 'README.txt','ПРОЧТИ.txt') { Add-ServiceFile "3DD-Mod\$n" "$docs\$n" }
+  Add-ServiceFile '3DD-Mod\installed-files.sha256' "$meta\files.sha256"
+  Add-ServiceFile '3DD-Mod\version.txt' "$meta\version.txt"
+}
+function Add-FullFiles {
+  $version = [IO.File]::ReadAllText("$tools\version.txt").Trim()
+  $lite = $version -match '^1\.60 Lite '
+  $kind = if ($lite) { 'lite' } else { 'full' }
+  $final = Read-Manifest "$tools\files.sha256"
+  Assert-FullManifest $final
+  Assert-Release $final $version $kind
+  Assert-RegularPath $installed
+  $upgrade = [IO.File]::Exists($installed)
+  $old = if ($upgrade) { Read-Manifest $installed } else { @{} }
+  $pilot = "$GamePath\pilot.ini"
+  $bio = "$GamePath\bio3.ini"
+  $packagePilot = "$root\files\pilot.ini"
+  Assert-RegularPath $pilot
+  Assert-RegularPath $bio
+  if ((Get-Digest $packagePilot) -ne $final['pilot.ini'].Hash) { throw 'Incorrect pilot.ini in this download' }
+  $renderW,$renderH = Get-Render (Read-Ini $packagePilot)
+  if (-not [IO.File]::Exists("$modDir\bio3.ini.original")) { Add-ServiceFile '3DD-Mod\bio3.ini.original' $bio }
+  if (-not $upgrade) {
+    foreach ($n in 'pilot.ini','d3d9.dll') {
+      $p = "$GamePath\$n"
+      Assert-RegularPath $p
+      if ([IO.File]::Exists($p) -and -not [IO.File]::Exists("$modDir\$n.original") -and (Get-Digest $p) -ne $final[$n].Hash) {
+        Add-ServiceFile "3DD-Mod\$n.original" $p
+      }
+    }
+  }
+  if ($upgrade -and [IO.File]::Exists($pilot)) {
+    $s = Read-Ini $pilot
+    $oldW,$oldH = Get-Render $s
+    $wasLite = if ([IO.File]::Exists("$modDir\version.txt")) { [IO.File]::ReadAllText("$modDir\version.txt") -match '^\d+\.\d+ Lite ' } else { $oldW -eq 1440 -and $oldH -eq 1080 }
+    if ($wasLite -ne $lite) {
+      $s = Set-Render $s $renderW $renderH
+      Add-Change 'pilot.ini' '' '' 0 ($latin.GetBytes($s))
+    } else { $renderW=$oldW; $renderH=$oldH }
+    Say (L 'Keeping 3DD preferences.' 'Сохраняем настройки 3DD.')
+  } else { Add-ServiceFile 'pilot.ini' $packagePilot }
+  $bioText = Set-BioRender (Read-Ini $bio) $renderW $renderH
+  Add-Change 'bio3.ini' '' '' 0 ($latin.GetBytes($bioText))
+  Say "3DD $version ($($renderW)x$renderH)"
+  foreach ($e in $final.Values) {
+    if ($e.Path -eq 'pilot.ini') { continue }
+    if ($e.Path -eq '3DD-Voice\speakers.ini' -and [IO.File]::Exists("$GamePath\$($e.Path)")) {
+      Assert-RegularPath "$GamePath\$($e.Path)"
+      if (-not $old.ContainsKey($e.Path) -or (Get-Digest "$GamePath\$($e.Path)") -ne $old[$e.Path].Hash) { continue }
+    }
+    Add-Change $e.Path "$root\files\$($e.Path)" $e.Hash $e.Size
+  }
+  foreach ($e in $old.Values) {
+    if ($final.ContainsKey($e.Path)) { continue }
+    $p = "$GamePath\$($e.Path)"
+    Assert-RegularPath $p
+    if ([IO.File]::Exists($p) -and (Get-Digest $p) -eq $e.Hash) { Add-Change $e.Path '' '-' 0 }
+  }
+  Add-Metadata $tools $root
 }
 
 try {
-  Say ("Resident Evil 3DD Mod $version - " + (L 'install over the GOG or Steam version of Resident Evil 3' 'установка поверх GOG- или Steam-версии Resident Evil 3')) Cyan
-  $GamePath = GameFolder $GamePath
-  if (-not $GamePath -and (IsGame (GameFolder (Split-Path $patchRoot -Parent)))) { $GamePath = GameFolder (Split-Path $patchRoot -Parent) }   # the patch unpacked inside the game folder
-  if (-not $GamePath) {
-    $found = New-Object System.Collections.Generic.List[string]
-    function Add([string]$p, [string]$what) { $p = GameFolder $p; if ((IsGame $p) -and -not ($found | Where-Object { $_.Split('|')[1] -eq (Resolve-Path -LiteralPath $p).ProviderPath.TrimEnd('\') })) { $found.Add($what + '|' + (Resolve-Path -LiteralPath $p).ProviderPath.TrimEnd('\')) } }
-    foreach ($key in 'HKLM:\SOFTWARE\WOW6432Node\GOG.com\Games\1266089300', 'HKLM:\SOFTWARE\GOG.com\Games\1266089300') { Add (Get-ItemProperty -LiteralPath $key -ErrorAction SilentlyContinue).path 'GOG' }
-    foreach ($p in SteamFolders) { Add $p 'Steam' }
-    if ($found.Count -eq 1 -or ($found.Count -gt 1 -and $Quiet)) { $GamePath = $found[0].Split('|')[1] }
-    elseif ($found.Count -gt 1) {
-      Say (L 'Resident Evil 3 was found in several places:' 'Resident Evil 3 найдена в нескольких местах:')
-      for ($i = 0; $i -lt $found.Count; $i++) { $w, $p = $found[$i].Split('|'); Say ("  $($i + 1)) $w`: $p") }
-      $n = Read-Host (L "Install into which one (1-$($found.Count))?" "В какую установить (1-$($found.Count))?")
-      if ($n -notmatch '^\s*\d+\s*$' -or [int]$n -lt 1 -or [int]$n -gt $found.Count) { Say (L 'Cancelled.' 'Отменено.'); Finish 0 }
-      $GamePath = $found[[int]$n - 1].Split('|')[1]
-    }
+  Say ('Resident Evil 3DD Mod 1.60 — ' + $(if ($delta) { L 'update from 1.50' 'обновление с 1.50' } else { L 'complete package' 'полная сборка' })) Cyan
+  $GamePath = Select-GameFolder $GamePath
+  if (-not $GamePath) { throw 'No game folder' }
+  Say $GamePath
+  $parent = [IO.Path]::GetDirectoryName($GamePath)
+  foreach ($n in 'RE3_MERCE.exe','ddraw.dll') { Assert-Required "$GamePath\$n" }
+  $main=Get-Digest "$GamePath\ResidentEvil3.exe"; $merc=Get-Digest "$GamePath\RE3_MERCE.exe"
+  $edition=$null
+  foreach ($b in $builds.Keys) {
+    if ($main -eq $builds[$b][0] -and $merc -eq $builds[$b][1]) { $edition=$b }
   }
-  if (-not $GamePath -and -not $Quiet) {
-    Add-Type -AssemblyName System.Windows.Forms
-    $dialog = New-Object System.Windows.Forms.FolderBrowserDialog
-    $dialog.Description = L 'Resident Evil 3 folder: GOG - the one with ResidentEvil3.exe, Steam - 4249120_Biohazard3' 'Папка Resident Evil 3: GOG - та, в которой лежит ResidentEvil3.exe, Steam - 4249120_Biohazard3'
-    if ($dialog.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) { $GamePath = GameFolder $dialog.SelectedPath }
+  if (-not $edition -or (Get-Digest "$GamePath\ddraw.dll") -ne $ddrawHash) {
+    throw (L 'Check ResidentEvil3.exe, RE3_MERCE.exe and ddraw.dll. Use GOG 1.0 hotfix4 in English, or Steam in English (4249120_Biohazard3\english).' 'Проверьте ResidentEvil3.exe, RE3_MERCE.exe и ddraw.dll. Требуется английская версия GOG 1.0 hotfix4 или Steam (4249120_Biohazard3\english).')
   }
-  if (-not (IsGame $GamePath)) { Fail (L 'the game folder with ResidentEvil3.exe was not found. Give it like this: Install.cmd "C:\path\to\Resident Evil 3"' 'не найдена папка игры с ResidentEvil3.exe. Укажите её так: Install.cmd "C:\путь\к\Resident Evil 3"') }
-  $GamePath = (Resolve-Path -LiteralPath $GamePath).ProviderPath.TrimEnd('\')
-  Say ((L 'Game folder: ' 'Папка игры: ') + $GamePath)
-
-  $exeHash = @{}
-  foreach ($name in 'ResidentEvil3.exe', 'RE3_MERCE.exe', 'ddraw.dll') {
-    $p = Join-Path $GamePath $name
-    if (-not (Test-Path -LiteralPath $p -PathType Leaf)) { Fail (L "$name is missing from the game folder - the full GOG or Steam version of Resident Evil 3 is required" "в папке игры нет $name - нужна полная GOG- или Steam-версия Resident Evil 3") }
-    $exeHash[$name] = (Get-FileHash -LiteralPath $p -Algorithm SHA256).Hash
-  }
-  $edition = $null
-  foreach ($b in $builds.Keys) { if ($exeHash['ResidentEvil3.exe'] -eq $builds[$b]['ResidentEvil3.exe'] -and $exeHash['RE3_MERCE.exe'] -eq $builds[$b]['RE3_MERCE.exe']) { $edition = $b } }
-  $steamRoot = Split-Path $GamePath -Parent
-  $steamFolder = Test-Path -LiteralPath (Join-Path $steamRoot "${steamApp}_Launcher.exe") -PathType Leaf
-  if (-not $edition -or $exeHash['ddraw.dll'] -ne $wrapperHash) {
-    if ($steamFolder -and (Split-Path $GamePath -Leaf) -ne 'english') { Fail (L "this is the $(Split-Path $GamePath -Leaf) folder of the Steam version - the mod works only with the English one: $steamRoot\english" "это папка $(Split-Path $GamePath -Leaf) Steam-версии - мод работает только с английской: $steamRoot\english") }
-    Fail (L 'ResidentEvil3.exe, RE3_MERCE.exe or ddraw.dll differ from the GOG version 1.0 hotfix4 and from the Steam version (English) - the mod works only with them' 'ResidentEvil3.exe, RE3_MERCE.exe или ddraw.dll отличаются от GOG-версии 1.0 hotfix4 и от Steam-версии (английской) - мод работает только с ними')
-  }
-  Say ((L 'Version: ' 'Версия игры: ') + $(if ($edition -eq 'Steam') { 'Steam (english)' } else { 'GOG 1.0 hotfix4' }))
   if ($edition -eq 'Steam') {
-    $launcherIni = Join-Path $steamRoot "${steamApp}_Launcher.ini"
-    $lang = if (Test-Path -LiteralPath $launcherIni) { ([regex]::Match([IO.File]::ReadAllText($launcherIni), '(?m)^LanguageSetting=(\S+)')).Groups[1].Value } else { '' }
-    if ($lang -and $lang -ne 'english') { Say (L "Note: the Steam launcher of the game is set to '$lang'. The mod works only in the English version: choose English in the launcher (Language) before playing." "Внимание: в лаунчере Steam выбран язык '$lang'. Мод работает только в английской версии: перед игрой выберите в лаунчере English (Language).") Yellow }
+    Say (L 'Steam. Select English in the launcher.' 'Steam. Выберите English в лаунчере.')
+  } else { Say 'GOG 1.0 hotfix4' }
+  if ([IO.File]::Exists("$GamePath\HD-Remaster\installed-files.sha256")) {
+    throw (L 'Please uninstall the earlier build first via HD-Remaster\Uninstall.cmd.' 'Сначала удалите прежнюю сборку через HD-Remaster\Uninstall.cmd.')
   }
-  if (Test-Path -LiteralPath (Join-Path $GamePath 'HD-Remaster\installed-files.sha256') -PathType Leaf) {
-    Fail (L 'an earlier private build (HD Remaster) is installed here - remove it first: HD-Remaster\Uninstall.cmd' 'здесь установлена прежняя частная сборка (HD Remaster) - сначала удалите её: HD-Remaster\Uninstall.cmd')
-  }
-  $running = @(Get-Process -Name ResidentEvil3, RE3_MERCE, RE3Launcher, "${steamApp}_Launcher" -ErrorAction SilentlyContinue | Where-Object { $_.Path -and ($_.Path.StartsWith($GamePath, [StringComparison]::OrdinalIgnoreCase) -or ($steamFolder -and $_.Path.StartsWith($steamRoot, [StringComparison]::OrdinalIgnoreCase))) })
-  if ($running.Count) { Fail (L 'the game is running - close it and start the installation again' 'игра запущена - закройте её и запустите установку снова') }
-
-  # bio3.ini Width/Height = the render size of the patch's pilot.ini (the DLL patches the game's 1024x768 mode to it)
-  $pilot = [IO.File]::ReadAllText((Join-Path $filesRoot 'pilot.ini'))
-  $rw = [regex]::Match($pilot, '(?m)^render_width=(\d+)'); $rh = [regex]::Match($pilot, '(?m)^render_height=(\d+)')
-  $iniValues = [ordered]@{ Width = $(if ($rw.Success) { $rw.Groups[1].Value } else { '2560' }); Height = $(if ($rh.Success) { $rh.Groups[1].Value } else { '1920' }) }
-
-  $entries = foreach ($line in [IO.File]::ReadAllLines($manifestPath)) {
-    if (-not $line.Trim()) { continue }
-    $f = $line.Split("`t")
-    [pscustomobject]@{ Hash = $f[0].ToUpperInvariant(); Size = [int64]$f[1]; Path = $f[2] }
-  }
-  $need = [int64]0
-  foreach ($e in $entries) { $d = Join-Path $GamePath $e.Path; if (-not (Test-Path -LiteralPath $d -PathType Leaf) -or (Get-Item -LiteralPath $d).Length -ne $e.Size) { $need += $e.Size } }
-  # An update or a switch between the mod and its Lite edition: files the installed version listed and this one no longer has
-  # (1.19: pack\*\background.png and atlas.png became .r3tx) are removed before copying. Only paths of the earlier manifest
-  # inside the game folder.
-  $modDir = Join-Path $GamePath '3DD-Mod'
-  $oldManifest = Join-Path $modDir 'installed-files.sha256'
-  $stale = @(); $staleBytes = [int64]0
-  if (Test-Path -LiteralPath $oldManifest -PathType Leaf) {
-    $keep = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
-    foreach ($e in $entries) { [void]$keep.Add($e.Path) }
-    foreach ($line in [IO.File]::ReadAllLines($oldManifest)) {
-      $f = $line.Split("`t"); if ($f.Count -lt 3) { continue }; $rel = $f[2]
-      if ($keep.Contains($rel) -or [IO.Path]::IsPathRooted($rel) -or $rel -match '(^|[\\/])\.\.([\\/]|$)') { continue }
-      $p = Join-Path $GamePath $rel
-      if (Test-Path -LiteralPath $p -PathType Leaf) { $stale += $p; $staleBytes += (Get-Item -LiteralPath $p).Length }
-    }
-  }
-  $drive = New-Object System.IO.DriveInfo ([IO.Path]::GetPathRoot($GamePath))
-  $needGb = [math]::Round(($need + 200MB) / 1GB, 1); $freeGb = [math]::Round(($drive.AvailableFreeSpace + $staleBytes) / 1GB, 1)
-  Say (L "Mod files: $($entries.Count), space needed: $needGb GB, free: $freeGb GB" "Файлов мода: $($entries.Count), нужно места: $needGb ГБ, свободно: $freeGb ГБ")
-  if ($stale.Count) { Say (L "Files of the installed version to remove: $($stale.Count)" "Файлов прежней версии к удалению: $($stale.Count)") }
-  if ($drive.AvailableFreeSpace + $staleBytes -lt $need + 200MB) { Fail (L "not enough space on drive $($drive.Name): $needGb GB needed" "мало места на диске $($drive.Name): нужно $needGb ГБ") }
-  if (-not (Ask (L 'Install the mod into this folder?' 'Установить мод в эту папку?'))) { Say (L 'Cancelled.' 'Отменено.'); Finish 0 }
-
-  $writable = $true
-  try { New-Item -ItemType Directory -Force -Path $modDir | Out-Null; [IO.File]::WriteAllText((Join-Path $modDir 'write-test.tmp'), 'ok'); Remove-Item -LiteralPath (Join-Path $modDir 'write-test.tmp') }
-  catch { $writable = $false; $why = $_.Exception.Message }
-  if (-not $writable) {
+  Assert-GameClosed
+  $modDir = "$GamePath\3DD-Mod"
+  $installed = "$modDir\installed-files.sha256"
+  $pending = "$modDir\pending-160"
+  $seen = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+  $plan = [Collections.Generic.List[object]]::new()
+  Assert-RegularPath $pending
+  $newModDir = -not [IO.Directory]::Exists($modDir)
+  if ($delta -and $newModDir) { throw (L 'Install the complete 3DD 1.60 package in this game first.' 'В этой папке нужна полная сборка 3DD 1.60.') }
+  $prompt = if ($delta) { L 'Update this copy of 3DD 1.50 and keep your settings?' 'Обновить эту копию 3DD 1.50 с сохранением настроек?' }
+    else { L 'Install 3DD here?' 'Установить 3DD в эту папку?' }
+  if (-not (Confirm-Step $prompt)) { Finish 0 }
+  # Acquire a write probe with no residue. A lock is shared by both installation modes.
+  try {
+    [void][IO.Directory]::CreateDirectory($modDir)
+    $lock = [IO.FileStream]::new("$modDir\setup-160.lock",[IO.FileMode]::CreateNew,[IO.FileAccess]::Write,[IO.FileShare]::None,1024,[IO.FileOptions]::DeleteOnClose)
+  } catch {
+    if ([IO.File]::Exists("$modDir\setup-160.lock")) { throw (L 'Another installation is running.' 'Уже запущен другой установщик.') }
     $admin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
-    if ($admin -or $Quiet) { Fail (L "no write access to $GamePath ($why)" "нет права записи в $GamePath ($why)") }
-    Say (L 'Administrator rights are needed - restarting the installation...' 'Нужны права администратора - перезапуск установки...') Yellow
-    Start-Process powershell.exe -Verb RunAs -ArgumentList @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', "`"$PSCommandPath`"", '-GamePath', "`"$GamePath`"")
-    exit 0
+    if ($Quiet -or $admin) { throw }
+    Say (L 'Windows needs administrator permission to write to this folder.' 'Для записи в папку Windows запросит права администратора.') Yellow
+    $argsUac = @('-NoProfile','-ExecutionPolicy','Bypass','-File',('"' + $PSCommandPath + '"'),'-GamePath',('"' + $GamePath + '"'))
+    if ($delta) { $argsUac += '-Update' }
+    $child=Start-Process powershell.exe -Verb RunAs -ArgumentList $argsUac -Wait -PassThru
+    exit $child.ExitCode
   }
-  $iniPath = Join-Path $GamePath 'bio3.ini'
-  if (-not (Test-Path -LiteralPath $iniPath -PathType Leaf)) { Fail (L 'bio3.ini is missing from the game folder - start the game once without the mod' 'в папке игры нет bio3.ini - запустите игру один раз без мода') }
-  $iniBackup = Join-Path $modDir 'bio3.ini.original'
-  if (-not (Test-Path -LiteralPath $iniBackup)) { Copy-Item -LiteralPath $iniPath -Destination $iniBackup }
-  $ownDll = ($entries | Where-Object { $_.Path -eq 'd3d9.dll' }).Hash
-  $gameDll = Join-Path $GamePath 'd3d9.dll'
-  $dllBackup = Join-Path $modDir 'd3d9.dll.original'
-  if ((Test-Path -LiteralPath $gameDll) -and -not (Test-Path -LiteralPath (Join-Path $modDir 'installed-files.sha256')) -and -not (Test-Path -LiteralPath $dllBackup) -and
-      (Get-FileHash -LiteralPath $gameDll -Algorithm SHA256).Hash -ne $ownDll) { Copy-Item -LiteralPath $gameDll -Destination $dllBackup; Say (L 'A foreign d3d9.dll was saved to 3DD-Mod\d3d9.dll.original' 'Чужой d3d9.dll сохранён в 3DD-Mod\d3d9.dll.original') Yellow }
-
-  if ($stale.Count) {
-    foreach ($p in $stale) { Remove-Item -LiteralPath $p -Force }
-    Say (L "Files of the earlier version removed: $($stale.Count)" "Удалено файлов прежней версии: $($stale.Count)")
-  }
-  Say (L 'Copying files...' 'Копирование файлов...')
-  & robocopy.exe $filesRoot $GamePath /E /R:2 /W:1 /MT:8 /NFL /NDL /NJH /NJS /NP | Out-Null
-  if ($LASTEXITCODE -ge 8) { Fail (L "copying failed (robocopy, code $LASTEXITCODE)" "копирование не удалось (robocopy, код $LASTEXITCODE)") }
-
-  Say (L 'Checking files...' 'Проверка файлов...')
-  $activity = L 'Checking the mod files' 'Проверка файлов мода'
-  $i = 0; $fixed = 0
-  foreach ($e in $entries) {
-    $i++; if ($i % 250 -eq 0) { Write-Progress -Activity $activity -Status "$i / $($entries.Count)" -PercentComplete (100 * $i / $entries.Count) }
-    $d = Join-Path $GamePath $e.Path
-    if (-not (Test-Path -LiteralPath $d -PathType Leaf) -or (Get-FileHash -LiteralPath $d -Algorithm SHA256).Hash -ne $e.Hash) {
-      New-Item -ItemType Directory -Force -Path (Split-Path $d -Parent) | Out-Null
-      Copy-Item -LiteralPath (Join-Path $filesRoot $e.Path) -Destination $d -Force; $fixed++
-      if ((Get-FileHash -LiteralPath $d -Algorithm SHA256).Hash -ne $e.Hash) { Fail (L "$($e.Path) differs from the patch after copying (damaged download or disk)" "файл $($e.Path) не совпадает с патчем после копирования (повреждён архив или диск)") }
-    }
-  }
-  Write-Progress -Activity $activity -Completed
-  if ($fixed) { Say (L "Files copied again: $fixed" "Докопировано файлов: $fixed") }
-
-  $ini = [IO.File]::ReadAllText($iniPath, [Text.Encoding]::Default)
-  foreach ($k in $iniValues.Keys) {
-    $pattern = "(?m)^$k=[^\r\n]*"
-    if ($ini -notmatch $pattern) { Fail (L "bio3.ini has no $k= line" "в bio3.ini нет строки $k=") }
-    $ini = [regex]::Replace($ini, $pattern, ("$k=" + $iniValues[$k]).Replace('$', '$$'))
-  }
-  [IO.File]::WriteAllText($iniPath, $ini, [Text.Encoding]::Default)
-
-  Copy-Item -LiteralPath $manifestPath -Destination (Join-Path $modDir 'installed-files.sha256') -Force
-  foreach ($name in 'Uninstall-3DD.ps1', 'Uninstall.cmd', 'version.txt') { Copy-Item -LiteralPath (Join-Path $PSScriptRoot $name) -Destination (Join-Path $modDir $name) -Force }
-  foreach ($name in 'README.txt', 'ПРОЧТИ.txt') { Copy-Item -LiteralPath (Join-Path $patchRoot $name) -Destination (Join-Path $modDir $name) -Force }
-
-  Say ''
-  Say (L "Done: Resident Evil 3DD Mod $version is installed ($($entries.Count) files checked, render $($iniValues.Width)x$($iniValues.Height))." "Готово: Resident Evil 3DD Mod $version установлен ($($entries.Count) файлов проверено, рендер $($iniValues.Width)x$($iniValues.Height)).") Green
-  if ($edition -eq 'Steam') {
-    Say (L 'Start the game through Steam as usual: the game launcher, Story or Mercenaries (language English). In the game F8 switches original/mod, F7 60/30 fps.' 'Запуск - через Steam, как обычно: лаунчер игры, Story или Mercenaries (язык English). F8 в игре - оригинал/мод, F7 - 60/30 кадров.')
-    Say (L 'After "Verify integrity of game files" in Steam start Install.cmd again (Steam puts back bio3.ini).' 'После «Проверить целостность файлов игры» в Steam запустите Install.cmd ещё раз (Steam вернёт bio3.ini).')
-  } else {
-    Say (L 'Start the game as usual: GOG Galaxy, RE3Launcher.exe, ResidentEvil3.exe or RE3_MERCE.exe (Mercenaries). In the game F8 switches original/mod, F7 60/30 fps.' 'Запуск - как обычно: GOG Galaxy, RE3Launcher.exe, ResidentEvil3.exe или RE3_MERCE.exe (Mercenaries). F8 в игре - оригинал/мод, F7 - 60/30 кадров.')
-  }
-  Say ((L 'To remove the mod: ' 'Удаление мода: ') + "$modDir\Uninstall.cmd")
+  Restore-Transaction
+  # An interrupted full install can leave bio3.ini in pending-160 until the step above.
+  Assert-Required "$GamePath\bio3.ini"
+  Say (L 'Checking the installed version...' 'Проверяем установленную версию…')
+  if ($delta) { Add-UpdateFiles } else { Add-FullFiles }
+  Invoke-Transaction
+  Say (L '3DD 1.60 is ready. Start the game as usual. F5 opens the 3DD menu.' '3DD 1.60 готова. Запустите игру как обычно. F5 открывает меню 3DD.') Green
+  Say ((L 'Uninstall with ' 'Для удаления мода используйте ') + "$modDir\Uninstall.cmd")
   Finish 0
-} catch { Fail $_.Exception.Message }
+} catch {
+  if ($lock) { $lock.Dispose() }
+  Say ($_.Exception.Message) Red
+  if ($newModDir -and [IO.Directory]::Exists($modDir) -and -not [IO.Directory]::GetFileSystemEntries($modDir).Length) { [IO.Directory]::Delete($modDir) }
+  Finish 1
+}

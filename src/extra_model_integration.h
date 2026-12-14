@@ -240,7 +240,7 @@ inline void __cdecl doorBuildHook(){
 // cases stayed native in the harness (PL01) and Carlos's never changed.
 // The native flight, bounces, sounds and lifetime stay. The case tumbles in 3D at the native position and lies down
 // after its first bounce; when the native effect retires it (second ground or third wall contact) it stays on the
-// floor as an HD case until the room changes or kMaxResting newer cases push the oldest out.
+// floor as an HD case until the room changes or the room limit pushes the oldest one out.
 struct CaseType{const char* asset;float length,spin;};
 static const CaseType caseTypes[]={{"casing-pistol",66,0.78f},{"casing-pistol-nickel",66,0.78f},{"casing-rifle",88,0.7f},
     {"casing-shell",120,0.45f},{"casing-shell-blue",120,0.45f},{"casing-magnum",76,0.12f},{"casing-gatling",96,0.4f}};
@@ -249,7 +249,9 @@ constexpr int kCaseTypes=int(sizeof(caseTypes)/sizeof(caseTypes[0]));
 struct CaseTemplate{unsigned variant;std::uint16_t flags;std::int8_t acceleration[3];std::int16_t velocity[3];};
 static const CaseTemplate caseTemplates[]={{0,0xa093,{0,9,0},{140,-50,0}},{1,0xa09b,{0,9,0},{80,-20,0}},{2,0xa093,{0,9,0},{80,-20,0}},
     {10,0xa093,{0,9,0},{0,9,0}},{12,0xa09b,{0,9,0},{10,-20,0}}};
-constexpr std::size_t kMaxResting=64;
+constexpr int kMaxResting=64;
+static std::size_t restingLimit=kMaxResting;
+inline int caseLimit(int n){return (std::max)(0,(std::min)(kMaxResting,n));}
 static const re3model::Vec3 kUp{0,-1,0}; // native world is Y-down
 struct LiveCase{
     std::uint64_t generation=0;int type=-1;
@@ -264,6 +266,13 @@ static std::uint64_t effectAllocations=0,casesRetired=0;
 static std::deque<RestingCase> restingCases;
 static std::uint32_t caseRoom=~0u,restingVersion=0;
 static bool caseLogged[kCaseTypes]{};
+inline void trimRestingCases(){
+    while(restingCases.size()>restingLimit)restingCases.pop_front();
+}
+inline void keepRestingCase(const RestingCase& rest){
+    if(!restingLimit)return;
+    restingCases.push_back(rest);trimRestingCases();++restingVersion;
+}
 
 inline re3model::Vec3 rotateAround(re3model::Vec3 v,re3model::Vec3 k,float angle){
     const float c=std::cos(angle),s=std::sin(angle);
@@ -367,7 +376,7 @@ inline void stepLiveCase(LiveCase& live){
 // The native effect is gone: the case stays where it fell. A case that died against a wall in the air falls to the
 // floor of its shooter (+0x54), like the native bounce height.
 inline void retireCase(const LiveCase& live,const std::uint8_t* effect){
-    if(live.type<0||live.type>=kCaseTypes)return;
+    if(!restingLimit||live.type<0||live.type>=kCaseTypes)return;
     std::int32_t position[3];std::memcpy(position,live.position,sizeof(position));std::int32_t floorY=live.floorY;
     if(effect)for(unsigned r=0;r<3;++r)position[r]=read<std::int32_t>(effect,0x48+r*4);
     if(effect)floorY=read<std::int32_t>(effect,0x54);
@@ -383,7 +392,7 @@ inline void retireCase(const LiveCase& live,const std::uint8_t* effect){
     const float radius=bounds.radius*caseTypes[live.type].length/bounds.height;
     rest.centre={float(position[0]),float(position[1]),float(position[2])};rest.restY=float(floorY)-radius;
     if(rest.centre.y>rest.restY)rest.centre.y=rest.restY;
-    restingCases.push_back(rest);while(restingCases.size()>kMaxResting)restingCases.pop_front();++restingVersion;
+    keepRestingCase(rest);
     if(++casesRetired==1||casesRetired%200==0)log("MODEL_CASE_REST %s retired=%llu resting=%zu floor=%d lift=%.1f",caseTypes[live.type].asset,(unsigned long long)casesRetired,restingCases.size(),floorY,radius);
 }
 inline bool prepareCasing(void* packetPointer,void* effectPointer,int groupSize,int count,int projectionH,std::uint32_t* orderingTable,int command,int){
@@ -473,11 +482,19 @@ struct RestingGroup{std::int32_t position[3];re3model::FrameGeometry geometry;};
 struct RestingCache{std::uint32_t version=~0u;std::uint8_t camera[32]{},projection[0x14]{};D3DVIEWPORT9 viewport{};
     std::vector<RestingGroup> tables;re3model::Mesh materials;std::vector<int> types;};
 static RestingCache restingCache;
+// Called while paused in F5 or during installation, never from the native effect loop.
+// In-flight objects and their sound are independent of the optional floor decoration.
+inline void setRestingLimit(int n){
+    const auto limit=std::size_t(caseLimit(n));
+    if(limit==restingLimit)return;
+    restingLimit=limit;trimRestingCases();++restingVersion;
+    restingCache=RestingCache{};
+    log("MODEL_CASE_LIMIT max=%zu resting=%zu live=%zu",restingLimit,restingCases.size(),liveCases.size());
+}
 inline std::uint16_t constantBucket(void* context,std::uint16_t,std::uint16_t,std::uint16_t){return *static_cast<const std::uint16_t*>(context);}
-inline bool buildRestingCases(const re3model::Projection& base,RestingCache& cache){
+inline bool buildRestingCases(const re3model::Projection& base,RestingCache& cache,ChooseTable chooseTable){
     cache.tables.clear();cache.materials=re3model::Mesh{};cache.types.clear();
     std::vector<RestingDraw> draws;std::shared_ptr<ModelAsset> assets[kCaseTypes];std::uint32_t materialBase[kCaseTypes]{};
-    const auto chooseTable=reinterpret_cast<ChooseTable>(gameBase+0x5adc0);
     for(const auto& rest:restingCases){
         if(!assets[rest.type]){assets[rest.type]=getModel(caseTypes[rest.type].asset);if(!assets[rest.type])continue;
             materialBase[rest.type]=std::uint32_t(cache.materials.materials.size());
@@ -519,17 +536,17 @@ inline void drawRestingCases(){
     auto projection=actorProjection(context);
     if(!re3model::SetNativeProjectionRegisters(projection,context.gte.data(),context.gte.size()))return;
     D3DVIEWPORT9 viewport{};gameDevice->GetViewport(&viewport);
+    const auto chooseTable=reinterpret_cast<ChooseTable>(gameBase+0x5adc0);
     auto& cache=restingCache;
     const bool same=cache.version==restingVersion&&!std::memcmp(cache.camera,&context.camera,sizeof(cache.camera))&&
         !std::memcmp(cache.projection,context.gte.data()+0x70,sizeof(cache.projection))&&!std::memcmp(&cache.viewport,&viewport,sizeof(viewport));
     if(!same){
-        if(!buildRestingCases(projection,cache))return;
+        if(!buildRestingCases(projection,cache,chooseTable))return;
         cache.version=restingVersion;std::memcpy(cache.camera,&context.camera,sizeof(cache.camera));std::memcpy(cache.projection,context.gte.data()+0x70,sizeof(cache.projection));cache.viewport=viewport;
     }
     std::vector<re3model::MaterialTextures> caseTextures;
     for(const int type:cache.types){auto asset=getModel(caseTypes[type].asset);if(!asset){cache.version=~0u;return;}caseTextures.insert(caseTextures.end(),asset->textures.begin(),asset->textures.end());}
     if(caseTextures.size()!=cache.materials.materials.size()){cache.version=~0u;return;}
-    const auto chooseTable=reinterpret_cast<ChooseTable>(gameBase+0x5adc0);
     for(const auto& group:cache.tables){
         const auto& geometry=group.geometry;if(geometry.vertices.empty())continue;
         auto* table=chooseTable(group.position);if(!table||!accessible(table,1024*4,true))continue;
@@ -635,9 +652,10 @@ static void installExtraModels(){
     originalEffectLoop=reinterpret_cast<EffectLoop>(gameBase+0x58130);
     unsigned done=0;for(;done<6;++done)if(!re3bridge::detail::WritePatch(patches[done],true))break;
     if(done!=6){while(done)re3bridge::detail::WritePatch(patches[--done],false);log("MODEL_EXTRA_INSTALL_FAILED native calls restored");return;}
+    setRestingLimit(int(GetPrivateProfileIntA("pilot","casing_room_limit",kMaxResting,(root+"\\pilot.ini").c_str())));
     muzzle::install(); // fx 2026-11-08 muzzle (before the blood install line: its hooks only need the effect hooks above)
     installed=true;blood::install();nemesis_cloud::install();/* fx 2026-11-08 nemesis-cloud */log("MODEL_EXTRA_INSTALL_OK doors: any DO2 from props.txt (%zu door keys) + CORE02 cases (pistol/nickel/rifle/shell/blue shell/magnum/gatling, resting max %zu); original simulation retained",
-        re3prop::table.doors.size(),kMaxResting);
+        re3prop::table.doors.size(),restingLimit);
     fire::install();   // fx 2026-11-08 fire
     fxpages::install();   // r7 fx pages
 }
